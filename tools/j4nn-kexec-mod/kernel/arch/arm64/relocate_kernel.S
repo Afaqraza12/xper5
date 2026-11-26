@@ -32,27 +32,19 @@
 ENTRY(arm64_relocate_new_kernel)
 
 	/* 
-	 * Hardware Mailbox at physical 0xffce0000 (safe RAM, outside ramoops/pstore).
-	 * Memory at 0xffce0000 is identity-mapped in TTBR0 before jumping here.
-	 *
-	 * Layout at 0xffce0000:
-	 *   Offset 0:  Magic "KEXEC_LG" (0x4b455845435f4c47)
-	 *   Offset 8:  Step marker (10..19)
-	 *   Offset 16: Target entry address (x17)
-	 *   Offset 24: DTB address (x18)
-	 *   Offset 32: Page copy count
-	 *   Offset 40: SCTLR original value
-	 *   Offset 48: SCTLR new computed value (MMU off)
-	 *   Offset 56: CurrentEL value
+	 * Hardware Mailbox at physical 0xffb00000 (qcom,debug_memory, outside ramoops).
+	 * Memory at 0xffb00000 is identity-mapped as Device-nGnRnE (uncached) in TTBR0.
+	 * Every step write is followed by dsb sy so dirty state reaches DRAM immediately.
 	 */
 	movz	x25, #0x0000
-	movk	x25, #0xffce, lsl #16		/* x25 = 0xffce0000 (mailbox) */
+	movk	x25, #0xffcf, lsl #16		/* x25 = 0xffcf0000 (mailbox, tail of preserved ramoops:pmsg) */
 
 	movz	x26, #0x4c47
 	movk	x26, #0x435f, lsl #16
 	movk	x26, #0x5845, lsl #32
 	movk	x26, #0x4b45, lsl #48
 	str	x26, [x25]			/* Magic = KEXEC_LG */
+	dsb	sy
 
 	/* Setup the list loop variables. */
 	mov	x18, x2				/* x18 = dtb address */
@@ -70,12 +62,14 @@ ENTRY(arm64_relocate_new_kernel)
 	/* Step 10: Relocation code entry reached (identity mapping active) */
 	mov	x26, #10
 	str	x26, [x25, #8]
+	dsb	sy
 
 	/* Step 11: Current exception level read */
 	mrs	x9, CurrentEL
 	str	x9, [x25, #56]
 	mov	x26, #11
 	str	x26, [x25, #8]
+	dsb	sy
 
 	cmp	x9, #CurrentEL_EL2
 	b.eq	1f
@@ -86,6 +80,7 @@ ENTRY(arm64_relocate_new_kernel)
 	str	x9, [x25, #40]
 	mov	x26, #12
 	str	x26, [x25, #8]
+	dsb	sy
 
 	/* Step 13: The new SCTLR_EL1 value computed (MMU-off bits calculated) */
 	movz	x10, #0x100f
@@ -94,10 +89,12 @@ ENTRY(arm64_relocate_new_kernel)
 	str	x9, [x25, #48]
 	mov	x26, #13
 	str	x26, [x25, #8]
+	dsb	sy
 
 	/* Step 14: Immediately BEFORE the instruction that writes SCTLR_EL1 */
 	mov	x26, #14
 	str	x26, [x25, #8]
+	dsb	sy
 
 	/* The MMU-disable write */
 	msr	sctlr_el1, x9
@@ -105,6 +102,7 @@ ENTRY(arm64_relocate_new_kernel)
 	/* Step 15: Immediately AFTER that same instruction */
 	mov	x26, #15
 	str	x26, [x25, #8]
+	dsb	sy
 
 	/* Barrier / sync instruction */
 	isb
@@ -112,6 +110,7 @@ ENTRY(arm64_relocate_new_kernel)
 	/* Step 16: Immediately after the barrier/sync instruction that follows it */
 	mov	x26, #16
 	str	x26, [x25, #8]
+	dsb	sy
 	b	2f
 
 1:
@@ -120,6 +119,7 @@ ENTRY(arm64_relocate_new_kernel)
 	str	x9, [x25, #40]
 	mov	x26, #12
 	str	x26, [x25, #8]
+	dsb	sy
 
 	movz	x10, #0x100f
 	movk	x10, #0x0020, lsl #16
@@ -127,19 +127,23 @@ ENTRY(arm64_relocate_new_kernel)
 	str	x9, [x25, #48]
 	mov	x26, #13
 	str	x26, [x25, #8]
+	dsb	sy
 
 	mov	x26, #14
 	str	x26, [x25, #8]
+	dsb	sy
 
 	msr	sctlr_el2, x9
 
 	mov	x26, #15
 	str	x26, [x25, #8]
+	dsb	sy
 
 	isb
 
 	mov	x26, #16
 	str	x26, [x25, #8]
+	dsb	sy
 
 2:
 	/* Check if the new image needs relocation. */
@@ -148,6 +152,7 @@ ENTRY(arm64_relocate_new_kernel)
 	/* Step 17: Relocation copy loop entered */
 	mov	x26, #17
 	str	x26, [x25, #8]
+	dsb	sy
 
 .Lloop:
 	and	x12, x16, PAGE_MASK		/* x12 = addr */
@@ -194,6 +199,7 @@ ENTRY(arm64_relocate_new_kernel)
 	/* Step 18: Relocation copy loop finished */
 	mov	x26, #18
 	str	x26, [x25, #8]
+	dsb	sy
 
 	/* wait for writes from copy_page to finish */
 	dsb	sy
@@ -204,6 +210,7 @@ ENTRY(arm64_relocate_new_kernel)
 	/* Step 19: Immediately BEFORE the final jump to the new kernel's entry point */
 	mov	x26, #19
 	str	x26, [x25, #8]
+	dsb	sy
 
 	/* Start new image. */
 	mov	x0, x18

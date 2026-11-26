@@ -59,8 +59,10 @@ static void my_cpu_set_reserved_ttbr0(void)
 
 #ifdef CONFIG_ARM64_64K_PAGES
 #define MM_MMUFLAGS	PTE_ATTRINDX(MT_NORMAL) | PTE_FLAGS
+#define MM_DEVFLAGS	PTE_ATTRINDX(MT_DEVICE_nGnRnE) | PTE_FLAGS | PTE_PXN | PTE_UXN
 #else
 #define MM_MMUFLAGS	PMD_ATTRINDX(MT_NORMAL) | PMD_FLAGS
+#define MM_DEVFLAGS	PMD_ATTRINDX(MT_DEVICE_nGnRnE) | PMD_FLAGS | PMD_SECT_PXN | PMD_SECT_UXN
 #endif
 
 pgd_t *kexec_idmap_pg_dir = NULL;
@@ -68,7 +70,7 @@ pte_t *kexec_idmap_pt = NULL;
 static pte_t *pmd_table_for_pdx[PTRS_PER_PGD];
 static int next_pmd_table = 0;
 
-int kexec_idmap_add_page(phys_addr_t pa)
+static int kexec_idmap_add_page_flags(phys_addr_t pa, u64 flags, const char *kind)
 {
 	unsigned long pdx = pgd_index(pa);
 	pte_t *pmd;
@@ -90,9 +92,19 @@ int kexec_idmap_add_page(phys_addr_t pa)
 		pr_info("Created idmap PMD table for pdx %lu (pa 0x%lx)\n", pdx, (unsigned long)pa);
 	}
 
-	pmd[block_index(pa)] = __pte(block_align(pa) | MM_MMUFLAGS);
-	pr_info("Identity mapped 2MB block for pa 0x%lx\n", (unsigned long)pa);
+	pmd[block_index(pa)] = __pte(block_align(pa) | flags);
+	pr_info("Identity mapped 2MB %s block for pa 0x%lx\n", kind, (unsigned long)pa);
 	return 0;
+}
+
+int kexec_idmap_add_page(phys_addr_t pa)
+{
+	return kexec_idmap_add_page_flags(pa, MM_MMUFLAGS, "normal");
+}
+
+int kexec_idmap_add_device_page(phys_addr_t pa)
+{
+	return kexec_idmap_add_page_flags(pa, MM_DEVFLAGS, "device-nGnRnE");
 }
 
 int kexec_idmap_setup(void)

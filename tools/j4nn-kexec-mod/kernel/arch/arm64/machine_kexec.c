@@ -178,6 +178,16 @@ void watchdog_bite(int when)
 }
 EXPORT_SYMBOL(watchdog_bite);
 
+extern void __iomem *kexec_mb_base;
+
+static inline void kexec_mb_write(unsigned int off, u64 val)
+{
+	if (kexec_mb_base) {
+		writeq(val, kexec_mb_base + off);
+		dsb(sy);
+	}
+}
+
 /**
  * machine_kexec - Do the kexec reboot.
  *
@@ -188,26 +198,35 @@ void machine_kexec(struct kimage *kimage)
        phys_addr_t reboot_code_buffer_phys;
        void *reboot_code_buffer;
        bool stuck_cpus = cpus_are_stuck_in_kernel();
+       u64 tcr_val, sctlr_val, ttbr0_val, cur_el;
 
        BUG_ON(stuck_cpus || (num_online_cpus() > 1));
+
+       /* Step 1: Entered machine_kexec() */
+       kexec_mb_write(0, 0x4b455845435f4c47ULL);
+       kexec_mb_write(8, 1);
+       kexec_mb_write(16, kimage->start);
+       kexec_mb_write(24, 0);
+       kexec_mb_write(32, 0);
 
        /*
 	* New cpus may have become stuck_in_kernel after we loaded the image.
 	*/
        reboot_code_buffer_phys = page_to_phys(kimage->control_code_page);
        reboot_code_buffer = phys_to_virt(reboot_code_buffer_phys);
+       kexec_mb_write(80, reboot_code_buffer_phys);
 
        kexec_image_info(kimage);
 
-       pr_info("%s:%d: control_code_page:        %p\n", __func__, __LINE__,
+       pr_emerg("%s:%d: control_code_page:        %p\n", __func__, __LINE__,
 		kimage->control_code_page);
-       pr_info("%s:%d: reboot_code_buffer_phys:  %pa\n", __func__, __LINE__,
+       pr_emerg("%s:%d: reboot_code_buffer_phys:  %pa\n", __func__, __LINE__,
 		&reboot_code_buffer_phys);
-       pr_info("%s:%d: reboot_code_buffer:       %p\n", __func__, __LINE__,
+       pr_emerg("%s:%d: reboot_code_buffer:       %p\n", __func__, __LINE__,
 		reboot_code_buffer);
-       pr_info("%s:%d: relocate_new_kernel:      %p\n", __func__, __LINE__,
+       pr_emerg("%s:%d: relocate_new_kernel:      %p\n", __func__, __LINE__,
 		arm64_relocate_new_kernel);
-       pr_info("%s:%d: relocate_new_kernel_size: 0x%lx(%lu) bytes\n",
+       pr_emerg("%s:%d: relocate_new_kernel_size: 0x%lx(%lu) bytes\n",
 		__func__, __LINE__, arm64_relocate_new_kernel_size,
 		arm64_relocate_new_kernel_size);
 
@@ -218,11 +237,12 @@ void machine_kexec(struct kimage *kimage)
 	      arm64_relocate_new_kernel_size);
 
        /*
-	* Identity map the 2MB block containing reboot_code_buffer_phys and
-	* the persistent hardware mailbox at physical 0xffce0000 (safe upper pmsg).
+	* Identity map the 2MB block containing reboot_code_buffer_phys (normal)
+	* and the persistent hardware mailbox at physical 0xffb00000 (qcom,debug_memory,
+	* mapped uncached Device-nGnRnE so every store reaches DRAM immediately).
 	*/
        kexec_idmap_add_page(reboot_code_buffer_phys);
-       kexec_idmap_add_page(0xffce0000);
+       kexec_idmap_add_device_page(0xffcf0000);
 
        /* Flush the entire reboot_code_buffer page in preparation for its execution. */
        __flush_dcache_area(reboot_code_buffer, PAGE_SIZE);
@@ -237,13 +257,34 @@ void machine_kexec(struct kimage *kimage)
        if (kimage->head & IND_DONE)
 	       kexec_segment_flush(kimage);
 
-       pr_info("Bye!\n");
+       /* Step 2: Trampoline copied, idmap populated, caches flushed */
+       kexec_mb_write(8, 2);
+
+       tcr_val = read_sysreg(tcr_el1);
+       sctlr_val = read_sysreg(sctlr_el1);
+       cur_el = read_sysreg(CurrentEL);
+       pr_emerg("Bye! CurrentEL=0x%llx TCR_EL1=0x%llx (EPD0=%llu) SCTLR_EL1=0x%llx (WXN=%llu)\n",
+		cur_el, tcr_val, (tcr_val >> 7) & 1, sctlr_val, (sctlr_val >> 19) & 1);
        watchdog_bite(1);
 
        local_daif_mask();
 
+       /* Step 3: local_daif_mask() done, sysregs captured */
+       kexec_mb_write(40, sctlr_val);
+       kexec_mb_write(56, cur_el);
+       kexec_mb_write(64, tcr_val);
+       kexec_mb_write(8, 3);
+
        /* Install identity mapping in TTBR0 */
        kexec_idmap_install();
+
+       /* Step 4: kexec_idmap_install() done */
+       ttbr0_val = read_sysreg(ttbr0_el1);
+       kexec_mb_write(72, ttbr0_val);
+       kexec_mb_write(8, 4);
+
+       /* Step 5: Immediately BEFORE br reboot_code_buffer_phys */
+       kexec_mb_write(8, 5);
 
        /*
 	* Jump directly to arm64_relocate_new_kernel placed at reboot_code_buffer_phys.

@@ -20,6 +20,8 @@ int kexec_idmap_setup(void);
 
 int kexec_idmap_add_page(phys_addr_t pa);
 
+int kexec_idmap_add_device_page(phys_addr_t pa);
+
 void kexec_idmap_free(void);
 
 void kexec_idmap_install(void);

@@ -36,15 +36,21 @@ module_param(shim_hyp, int, 0);
 MODULE_PARM_DESC(shim_hyp,
 		 "Shim the HYP_SOFT_RESTART call for EL2 mode (default = 0)");
 
+#define KEXEC_MB_PHYS 0xffcf0000ULL
+
+void __iomem *kexec_mb_base;
+EXPORT_SYMBOL_GPL(kexec_mb_base);
+
 static ssize_t kexec_debug_log_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	void __iomem *mb = ioremap_cache(0xffce0000, 0x1000);
+	void __iomem *mb = kexec_mb_base;
 	u64 magic, step, target, dtb, pages, sctlr_orig, sctlr_new, cur_el;
-	ssize_t ret;
+	u64 tcr_el1, ttbr0_el1, tramp_pa;
 
 	if (!mb)
-		return sprintf(buf, "[-] Failed to ioremap_cache 0xffce0000\n");
+		return sprintf(buf, "[-] kexec_mb_base (0x%llx) not mapped\n", KEXEC_MB_PHYS);
 
+	dsb(sy);
 	magic      = readq(mb);
 	step       = readq(mb + 8);
 	target     = readq(mb + 16);
@@ -53,20 +59,32 @@ static ssize_t kexec_debug_log_show(struct kobject *kobj, struct kobj_attribute 
 	sctlr_orig = readq(mb + 40);
 	sctlr_new  = readq(mb + 48);
 	cur_el     = readq(mb + 56);
+	tcr_el1    = readq(mb + 64);
+	ttbr0_el1  = readq(mb + 72);
+	tramp_pa   = readq(mb + 80);
 
-	ret = sprintf(buf,
-		"=== KEXEC HARDWARE MAILBOX (0xffce0000) ===\n"
+	return sprintf(buf,
+		"=== KEXEC HARDWARE MAILBOX (0x%llx, uncached) ===\n"
 		"Magic:        0x%llx (%s)\n"
 		"Step:         %llu (%s)\n"
 		"CurrentEL:    0x%llx (EL%llu)\n"
-		"SCTLR Orig:   0x%llx\n"
+		"TCR_EL1:      0x%llx (EPD0=%llu, T0SZ=%llu)\n"
+		"TTBR0_EL1:    0x%llx\n"
+		"TrampolinePA: 0x%llx\n"
+		"SCTLR Orig:   0x%llx (M=%llu, WXN=%llu)\n"
 		"SCTLR New:    0x%llx\n"
 		"Target Entry: 0x%llx\n"
 		"DTB Address:  0x%llx\n"
 		"Pages Copied: %llu (0x%llx bytes)\n"
-		"===========================================\n",
+		"=================================================\n",
+		KEXEC_MB_PHYS,
 		magic, (magic == 0x4b455845435f4c47ULL) ? "VALID KEXEC_LG" : "INVALID / UNWRITTEN",
-		step, (step == 10) ? "Step 10: Relocation code entry reached (identity map active)" :
+		step, (step == 1)  ? "Step 1: Entered machine_kexec()" :
+		      (step == 2)  ? "Step 2: Trampoline copied, idmap populated, caches flushed" :
+		      (step == 3)  ? "Step 3: local_daif_mask() done, sysregs captured" :
+		      (step == 4)  ? "Step 4: kexec_idmap_install() done (TTBR0 switched)" :
+		      (step == 5)  ? "Step 5: Immediately BEFORE br reboot_code_buffer_phys" :
+		      (step == 10) ? "Step 10: Relocation code entry reached (identity map active)" :
 		      (step == 11) ? "Step 11: CurrentEL read" :
 		      (step == 12) ? "Step 12: SCTLR_EL1 read" :
 		      (step == 13) ? "Step 13: New SCTLR_EL1 computed (MMU-off bits calculated)" :
@@ -75,24 +93,25 @@ static ssize_t kexec_debug_log_show(struct kobject *kobj, struct kobj_attribute 
 		      (step == 16) ? "Step 16: Immediately AFTER isb (barrier finished)" :
 		      (step == 17) ? "Step 17: Relocation copy loop entered" :
 		      (step == 18) ? "Step 18: Relocation copy loop finished" :
-		      (step == 19) ? "Step 19: Immediately BEFORE br x17 (jump to new kernel/purgatory)" :
+		      (step == 19) ? "Step 19: Immediately BEFORE br x17 (jump to purgatory/kernel)" :
 		      (step == 777) ? "Step 777: CALIBRATION TEST PATTERN (survived reboot!)" : "Unknown",
 		cur_el, (cur_el >> 2) & 3,
-		sctlr_orig, sctlr_new,
+		tcr_el1, (tcr_el1 >> 7) & 1, tcr_el1 & 0x3f,
+		ttbr0_el1,
+		tramp_pa,
+		sctlr_orig, sctlr_orig & 1, (sctlr_orig >> 19) & 1,
+		sctlr_new,
 		target, dtb, pages, pages * 4096);
-
-	iounmap(mb);
-	return ret;
 }
 
 static ssize_t kexec_debug_log_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
 {
-	void __iomem *mb = ioremap_cache(0xffce0000, 0x1000);
-	if (mb) {
-		writeq(0x4b455845435f4c47ULL, mb);
-		writeq(777, mb + 8);
-		iounmap(mb);
-		pr_info("kexec_debug: wrote test pattern to 0xffce0000\n");
+	if (kexec_mb_base) {
+		writeq(0x4b455845435f4c47ULL, kexec_mb_base);
+		writeq(777, kexec_mb_base + 8);
+		writeq(0xdeadbeefcafebabeULL, kexec_mb_base + 16);
+		dsb(sy);
+		pr_info("kexec_debug: wrote uncached calibration test pattern (Step 777) to 0x%llx\n", KEXEC_MB_PHYS);
 	}
 	return count;
 }
@@ -117,6 +136,14 @@ kexecmod_arm64_init(void)
 		return err;
 	}
 
+	/* Map uncached hardware mailbox at qcom,debug_memory (0xffb00000) */
+	kexec_mb_base = ioremap(KEXEC_MB_PHYS, 0x1000);
+	if (!kexec_mb_base) {
+		pr_warn("Failed to ioremap(0x%llx, 0x1000) for kexec mailbox\n", KEXEC_MB_PHYS);
+	} else {
+		pr_info("Mapped uncached kexec mailbox at 0x%llx -> %p\n", KEXEC_MB_PHYS, kexec_mb_base);
+	}
+
 	/* Expose hardware mailbox to sysfs */
 	if (sysfs_create_file(kernel_kobj, &kexec_debug_log_attr.attr) != 0) {
 		pr_warn("Failed to create /sys/kernel/kexec_debug_log\n");
@@ -131,6 +158,10 @@ static void __exit
 kexecmod_arm64_exit(void)
 {
 	sysfs_remove_file(kernel_kobj, &kexec_debug_log_attr.attr);
+	if (kexec_mb_base) {
+		iounmap(kexec_mb_base);
+		kexec_mb_base = NULL;
+	}
 	kexec_idmap_free();
 
 	/* Unload compatibility layer */

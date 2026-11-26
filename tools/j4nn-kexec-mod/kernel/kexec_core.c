@@ -38,6 +38,7 @@
 #include <linux/compiler.h>
 #include <linux/hugetlb.h>
 #include <linux/frame.h>
+#include <linux/input/qpnp-power-on.h>
 
 #include <asm/page.h>
 #include <asm/sections.h>
@@ -47,6 +48,7 @@
 
 #include "kexec.h"
 #include "kexec_internal.h"
+#include "kexec_compat.h"
 
 DEFINE_MUTEX(kexec_mutex);
 
@@ -669,8 +671,15 @@ int kernel_kexec(void)
        }
 
        {
+	       int freeze_err;
+
 	       kexec_in_progress = true;
-	       kernel_restart_prepare(NULL);
+	       pr_emerg("kexec_mod: [1/5] freezing userspace processes...\n");
+	       freeze_err = kexec_freeze_userspace();
+	       pr_emerg("kexec_mod: [2/5] freeze_processes returned %d; running kernel_restart_prepare(\"panic\") + PMIC WARM_RESET...\n", freeze_err);
+	       kernel_restart_prepare("panic");
+	       qpnp_pon_system_pwr_off(PON_POWER_OFF_WARM_RESET);
+	       pr_emerg("kexec_mod: [3/5] migrate_to_reboot_cpu...\n");
 	       migrate_to_reboot_cpu();
 
 	       /*
@@ -680,8 +689,9 @@ int kernel_kexec(void)
 		* CPU hotplug again; so re-enable it here.
 		*/
 	       cpu_hotplug_enable();
-	       pr_emerg("Starting new kernel\n");
+	       pr_emerg("kexec_mod: [4/5] Starting new kernel (machine_shutdown)...\n");
 	       machine_shutdown();
+	       pr_emerg("kexec_mod: [5/5] entering machine_kexec...\n");
        }
 
        machine_kexec(kexec_image);

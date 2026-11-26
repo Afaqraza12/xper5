@@ -38,6 +38,7 @@ static void (*machine_shutdown_ptr)(void);
 static void (*kernel_restart_prepare_ptr)(char*);
 static void (*migrate_to_reboot_cpu_ptr)(void);
 static void (*cpu_hotplug_enable_ptr)(void);
+static int (*freeze_processes_ptr)(void);
 
 void machine_shutdown(void)
 {
@@ -57,6 +58,15 @@ void migrate_to_reboot_cpu(void)
 void cpu_hotplug_enable(void)
 {
 	cpu_hotplug_enable_ptr();
+}
+
+int kexec_freeze_userspace(void)
+{
+	if (!freeze_processes_ptr) {
+		pr_warn("freeze_processes not resolved, skipping userspace freeze\n");
+		return -ENOENT;
+	}
+	return freeze_processes_ptr();
 }
 
 static void *ksym(const char *name)
@@ -84,6 +94,12 @@ int kexec_compat_load()
 		wdog_disable(*wdog_data_ptr);
 	} else
 		pr_info("could not resolve qcom wdog_disable\n");
+
+	freeze_processes_ptr = ksym("freeze_processes");
+	if (freeze_processes_ptr)
+		pr_info("resolved freeze_processes at %p\n", freeze_processes_ptr);
+	else
+		pr_warn("could not resolve freeze_processes\n");
 
 	if (!(machine_shutdown_ptr = ksym("machine_shutdown"))
 	    || !(migrate_to_reboot_cpu_ptr = ksym("migrate_to_reboot_cpu"))

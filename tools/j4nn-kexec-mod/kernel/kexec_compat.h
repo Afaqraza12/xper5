@@ -38,4 +38,9 @@ int kexec_compat_load(void);
  */
 void kexec_compat_unload(void);
 
+/**
+ * Freeze userspace processes before device_shutdown() to prevent init/vold SIGBUS panics.
+ */
+int kexec_freeze_userspace(void);
+
 #endif /* LINUX_KEXEC_COMPAT_H */
