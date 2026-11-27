@@ -190,11 +190,13 @@ $BB mount -t tmpfs -o noexec,nosuid,nodev,mode=0755,uid=0,gid=0 tmpfs /newroot/s
 $BB mount --bind /dev/.kexec_ovl/fstab.default /newroot/vendor/etc/fstab.default
 $BB mount --bind /dev/.kexec_empty_mods /newroot/vendor/lib/modules
 
-# Mask ALL system & vendor USB gadget teardown + flash-writing/bootctrl/TA/QSEE-TZ services!
+# Mask ALL system & vendor USB gadget teardown + flash-writing/bootctrl/TA/QSEE-TZ/OTA-verifier services!
 for rc in \
     /newroot/system/etc/init/hw/init.usb.configfs.rc \
     /newroot/system/etc/init/hw/init.usb.rc \
     /newroot/system/etc/init/usbd.rc \
+    /newroot/system/etc/init/update_verifier.rc \
+    /newroot/system/etc/init/update_engine.rc \
     /newroot/vendor/etc/init/hw/init.qcom.usb.rc \
     /newroot/vendor/etc/init/init.sony.usb.rc \
     /newroot/vendor/etc/init/init.sony.usb.eng.rc \
@@ -216,9 +218,18 @@ for rc in \
     /newroot/vendor/etc/init/init.sony.idd.rc \
     /newroot/vendor/etc/init/vendor_flash_recovery.rc \
     /newroot/vendor/etc/init/trigger_ffu.rc \
-    /newroot/vendor/etc/init/nv_updater.rc; do
+    /newroot/vendor/etc/init/nv_updater.rc \
+    /newroot/vendor/etc/init/ipacm.rc \
+    /newroot/vendor/etc/init/vendor.ipacm.rc; do
     [ -f "$rc" ] && $BB mount --bind /dev/.kexec_ovl/empty.rc "$rc"
 done
+
+# Surgically patch system init.rc in RAM to skip blocking update_verifier_nonencrypted
+if [ -f /newroot/system/etc/init/hw/init.rc ]; then
+    $BB sed -e 's|^\([[:space:]]*exec_start update_verifier_nonencrypted\)|#kexec \1|' \
+        /newroot/system/etc/init/hw/init.rc > /dev/.kexec_ovl/init.rc
+    $BB mount --bind /dev/.kexec_ovl/init.rc /newroot/system/etc/init/hw/init.rc
+fi
 
 # Surgically patch init.qcom.rc & init.target.rc in RAM:
 # - Prevent warm-kexec DSP/NPU/CVP cold-boot PIL collisions
@@ -253,5 +264,25 @@ log "Trigger /dev/.kexec_go detected! Switching root -> Android /system/bin/init
 $BB mount --move /dev  /newroot/dev
 $BB mount --move /proc /newroot/proc
 $BB mount --move /sys  /newroot/sys
+
+# Spawn post-switch_root Android-chroot guardian BEFORE switch_root so its root is /newroot:
+# 1) Native-root telnetd on port 2324 (direct access to Android getprop/logcat/dumpsys!)
+# 2) Keeps usb0 192.168.7.2/24 + iptables ACCEPT alive so netd never cuts off our NBD rootfs!
+/newroot/dev/.kexec_bin/busybox chroot /newroot /dev/.kexec_bin/sh -c '
+    BB=/dev/.kexec_bin/busybox
+    "$BB" telnetd -p 2324 -l /dev/.kexec_bin/sh 2>/dev/null || true
+    while true; do
+        if ! "$BB" ip -4 addr show dev usb0 2>/dev/null | "$BB" grep -q 192.168.7.2; then
+            "$BB" ip addr add 192.168.7.2/24 dev usb0 2>/dev/null || true
+            "$BB" ip link set usb0 up 2>/dev/null || true
+        fi
+        if [ -x /system/bin/iptables ]; then
+            /system/bin/iptables -C INPUT -i usb0 -j ACCEPT 2>/dev/null || /system/bin/iptables -I INPUT 1 -i usb0 -j ACCEPT 2>/dev/null || true
+            /system/bin/iptables -C OUTPUT -o usb0 -j ACCEPT 2>/dev/null || /system/bin/iptables -I OUTPUT 1 -o usb0 -j ACCEPT 2>/dev/null || true
+        fi
+        "$BB" sleep 2
+    done
+' </dev/null >/dev/null 2>&1 &
+$BB usleep 200000 2>/dev/null || $BB sleep 1
 
 exec $BB switch_root /newroot /system/bin/init selinux_setup
