@@ -190,7 +190,7 @@ $BB mount -t tmpfs -o noexec,nosuid,nodev,mode=0755,uid=0,gid=0 tmpfs /newroot/s
 $BB mount --bind /dev/.kexec_ovl/fstab.default /newroot/vendor/etc/fstab.default
 $BB mount --bind /dev/.kexec_empty_mods /newroot/vendor/lib/modules
 
-# Mask ALL system & vendor USB gadget teardown + flash-writing/bootctrl/TA services!
+# Mask ALL system & vendor USB gadget teardown + flash-writing/bootctrl/TA/QSEE-TZ services!
 for rc in \
     /newroot/system/etc/init/hw/init.usb.configfs.rc \
     /newroot/system/etc/init/hw/init.usb.rc \
@@ -200,6 +200,13 @@ for rc in \
     /newroot/vendor/etc/init/init.sony.usb.eng.rc \
     /newroot/vendor/etc/init/android.hardware.usb@1.2-service-qti.rc \
     /newroot/vendor/etc/init/android.hardware.boot@1.1-service.rc \
+    /newroot/vendor/etc/init/qseecomd.rc \
+    /newroot/vendor/etc/init/vendor.qti.hardware.qseecom@1.0-service.rc \
+    /newroot/vendor/etc/init/vendor.qti.hardware.soter@1.0-service.rc \
+    /newroot/vendor/etc/init/keymasterd.rc \
+    /newroot/vendor/etc/init/android.hardware.keymaster@4.1-service-qti.rc \
+    /newroot/vendor/etc/init/android.hardware.gatekeeper@1.0-service-qti.rc \
+    /newroot/vendor/etc/init/wait_for_keymaster.rc \
     /newroot/vendor/etc/init/vendor.qti.rmt_storage.rc \
     /newroot/vendor/etc/init/vendor.somc.hardware.miscta-somc.rc \
     /newroot/vendor/etc/init/vendor.somc.hardware.miscta@1.0-service.rc \
@@ -212,6 +219,28 @@ for rc in \
     /newroot/vendor/etc/init/nv_updater.rc; do
     [ -f "$rc" ] && $BB mount --bind /dev/.kexec_ovl/empty.rc "$rc"
 done
+
+# Surgically patch init.qcom.rc & init.target.rc in RAM:
+# - Prevent warm-kexec DSP/NPU/CVP cold-boot PIL collisions
+# - Prevent wait_for_keymaster blocking mount_all --late (/data on /dev/nbd1)
+# - Prevent rw spunvm mount (Iron Rule)
+if [ -f /newroot/vendor/etc/init/hw/init.qcom.rc ]; then
+    $BB sed \
+        -e 's|^\([[:space:]]*write /sys/kernel/boot_adsp/boot 1\)|#kexec \1|' \
+        -e 's|^\([[:space:]]*write /sys/kernel/boot_cdsp/boot 1\)|#kexec \1|' \
+        -e 's|^\([[:space:]]*write /sys/devices/virtual/npu/msm_npu/boot 1\)|#kexec \1|' \
+        -e 's|^\([[:space:]]*write /sys/devices/virtual/cvp/cvp/boot 1\)|#kexec \1|' \
+        /newroot/vendor/etc/init/hw/init.qcom.rc > /dev/.kexec_ovl/init.qcom.rc
+    $BB mount --bind /dev/.kexec_ovl/init.qcom.rc /newroot/vendor/etc/init/hw/init.qcom.rc
+fi
+if [ -f /newroot/vendor/etc/init/hw/init.target.rc ]; then
+    $BB sed \
+        -e 's|^\([[:space:]]*exec_start wait_for_keymaster\)|#kexec \1|' \
+        -e 's|^\([[:space:]]*wait /dev/block/bootdevice/by-name/spunvm\)|#kexec \1|' \
+        -e 's|^\([[:space:]]*mount vfat /dev/block/bootdevice/by-name/spunvm\)|#kexec \1|' \
+        /newroot/vendor/etc/init/hw/init.target.rc > /dev/.kexec_ovl/init.target.rc
+    $BB mount --bind /dev/.kexec_ovl/init.target.rc /newroot/vendor/etc/init/hw/init.target.rc
+fi
 
 log "All filesystems & Iron-Rule overlays mounted! Waiting for /dev/.kexec_go (COM4 / telnet 192.168.7.2:2323 LIVE)..."
 led 0 255 0
