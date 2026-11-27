@@ -13,7 +13,8 @@ log() {
 
 M_PROC=$($BB mount -t proc proc /proc 2>&1); RC_PROC=$?
 M_SYS=$($BB mount -t sysfs sysfs /sys 2>&1); RC_SYS=$?
-$BB mkdir -p /dev/pts /dev/shm /dev/mapper /dev/.kexec_bin /dev/.kexec_ovl /dev/.kexec_empty_mods
+$BB mkdir -p /dev/socket /dev/block /dev/block/by-name /dev/input /dev/graphics /dev/selinux /dev/pts /dev/shm /dev/mapper /dev/.kexec_bin /dev/.kexec_ovl /dev/.kexec_empty_mods
+$BB chmod 755 /dev/socket /dev/block /dev/input /dev/graphics /dev/selinux
 $BB mount -t devpts devpts /dev/pts 2>/dev/null || true
 $BB mkdir -p /sys/kernel/config
 M_CFG=$($BB mount -t configfs none /sys/kernel/config 2>&1); RC_CFG=$?
