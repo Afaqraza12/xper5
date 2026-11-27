@@ -279,6 +279,17 @@ if [ -f /newroot/vendor/etc/vintf/manifest_lahaina.xml ]; then
     $BB mount --bind /dev/.kexec_ovl/manifest_lahaina.xml /newroot/vendor/etc/vintf/manifest_lahaina.xml
 fi
 
+# 4-byte volatile RAM patch on /system/lib64/libkm_compat.so (offset 0x29f30 = 171824):
+# Changes `cbz w0, 0x29fa0` (0x34000380) -> `tbz w0, #1, 0x29fa0` (0x36080380) inside
+# KeyMintDevice::createKeyMintDevice() so SecurityLevel::TRUSTED_ENVIRONMENT (1) falls back
+# to LineageOS's built-in PureSoft KeyMint (getSoftwareKeymintDevice) without TrustZone/QSEE!
+if [ -f /newroot/system/lib64/libkm_compat.so ]; then
+    $BB cp /newroot/system/lib64/libkm_compat.so /dev/.kexec_ovl/libkm_compat.so
+    $BB printf '\x80\x03\x08\x36' | $BB dd of=/dev/.kexec_ovl/libkm_compat.so bs=1 seek=171824 conv=notrunc 2>/dev/null || true
+    $BB chmod 644 /dev/.kexec_ovl/libkm_compat.so
+    $BB mount --bind /dev/.kexec_ovl/libkm_compat.so /newroot/system/lib64/libkm_compat.so
+fi
+
 # Surgically patch system init.rc in RAM to skip blocking update_verifier_nonencrypted
 if [ -f /newroot/system/etc/init/hw/init.rc ]; then
     $BB sed -e 's|^\([[:space:]]*exec_start update_verifier_nonencrypted\)|#kexec \1|' \
@@ -351,8 +362,9 @@ $BB mount --move /sys  /newroot/sys
     ticks=0
     while true; do
         ticks=$((ticks + 1))
-        # Ensure DRM/GPU/ION nodes stay 0666 so composer-service & SurfaceFlinger always open them cleanly
+        # Ensure DRM/GPU/ION & touchscreen/key input nodes stay accessible across ueventd coldboot
         "$BB" chmod 0666 /dev/dri/card0 /dev/dri/renderD128 /dev/kgsl-3d0 /dev/ion 2>/dev/null || true
+        "$BB" chmod 0660 /dev/input/event* 2>/dev/null || true
         if ! "$BB" ip -4 addr show dev usb0 2>/dev/null | "$BB" grep -q 192.168.7.2; then
             "$BB" ip addr add 192.168.7.2/24 dev usb0 2>/dev/null || true
             "$BB" ip link set usb0 up 2>/dev/null || true
