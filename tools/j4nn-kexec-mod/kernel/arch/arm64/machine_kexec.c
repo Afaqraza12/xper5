@@ -18,9 +18,15 @@
 #include <linux/delay.h>
 #include <linux/arm-smccc.h>
 
+#define HH_VIRT_WDT_CONTROL \
+	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_32, \
+			   ARM_SMCCC_OWNER_VENDOR_HYPERVISOR, 0x0005)
 #define HH_VIRT_WDT_PET \
 	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_32, \
 			   ARM_SMCCC_OWNER_VENDOR_HYPERVISOR, 0x0007)
+#define HH_VIRT_WDT_SET_TIME \
+	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_32, \
+			   ARM_SMCCC_OWNER_VENDOR_HYPERVISOR, 0x0008)
 
 #include <asm/cacheflush.h>
 #include <asm/cpu_ops.h>
@@ -281,11 +287,17 @@ void machine_kexec(struct kimage *kimage)
 		cur_el, tcr_val, (tcr_val >> 7) & 1, sctlr_val, (sctlr_val >> 19) & 1);
        watchdog_bite(1);
 
-       /* Pet Gunyah hh-watchdog right before handover for a fresh ~11s window */
+       /* Reprogram Gunyah hh-watchdog (disable -> set 20s/22s -> re-enable -> pet)
+        * so guest boots cleanly past t=0.894s (when using live_pdx214_nowdt.dtb)
+        * and automatically warm-resets at 22s with full guest console-ramoops-0!
+        */
        {
 	       struct arm_smccc_res wdt_res;
+	       arm_smccc_1_1_smc(HH_VIRT_WDT_CONTROL, 2, &wdt_res);
+	       arm_smccc_1_1_smc(HH_VIRT_WDT_SET_TIME, 20000, 22000, &wdt_res);
+	       arm_smccc_1_1_smc(HH_VIRT_WDT_CONTROL, 3, &wdt_res);
 	       arm_smccc_1_1_smc(HH_VIRT_WDT_PET, 0, &wdt_res);
-	       pr_emerg("kexec_mod: hh-watchdog pet SMC a0=0x%lx\n", wdt_res.a0);
+	       pr_emerg("kexec_mod: hh-watchdog 22s diagnostic timer armed a0=0x%lx\n", wdt_res.a0);
        }
 
        local_daif_mask();
