@@ -224,6 +224,10 @@ for rc in \
     /newroot/vendor/etc/init/android.hardware.identity-service-qti.rc \
     /newroot/vendor/etc/init/android.hardware.drm@1.3-service.widevine.rc \
     /newroot/vendor/etc/init/vendor.somc.hardware.camera.provider@1.0-service.rc \
+    /newroot/vendor/etc/init/vendor.qti.adsprpc-guestos-service.rc \
+    /newroot/vendor/etc/init/vendor.qti.audio-adsprpc-service.rc \
+    /newroot/vendor/etc/init/vendor.qti.cdsprpc-service.rc \
+    /newroot/vendor/etc/init/vendor.sensors.sscrpcd.rc \
     /newroot/vendor/etc/init/keymasterd.rc \
     /newroot/vendor/etc/init/android.hardware.keymaster@4.1-service-qti.rc \
     /newroot/vendor/etc/init/android.hardware.gatekeeper@1.0-service-qti.rc \
@@ -242,6 +246,38 @@ for rc in \
     /newroot/vendor/etc/init/vendor.ipacm.rc; do
     [ -f "$rc" ] && $BB mount --bind /dev/.kexec_ovl/empty.rc "$rc"
 done
+
+# Mask VINTF manifests for masked HALs so hwservicemanager returns nullptr immediately
+# instead of blocking vold (IBootControl -> supportsCheckpoint -> system_server!) and UsbService (IUsb)!
+$BB printf '<manifest version="1.0" type="device"></manifest>\n' > /dev/.kexec_ovl/empty_manifest.xml
+$BB chmod 644 /dev/.kexec_ovl/empty_manifest.xml
+for mf in \
+    /newroot/vendor/etc/vintf/manifest/android.hardware.boot@1.1.xml \
+    /newroot/vendor/etc/vintf/manifest/android.hardware.usb@1.2-service.xml \
+    /newroot/vendor/etc/vintf/manifest/manifest_android.hardware.drm@1.3-service.widevine.xml \
+    /newroot/vendor/etc/vintf/manifest/vendor.somc.hardware.camera.provider.manifest.xml \
+    /newroot/vendor/etc/vintf/manifest/vendor.somc.hardware.aidlmiscta-somc.xml; do
+    [ -f "$mf" ] && $BB mount --bind /dev/.kexec_ovl/empty_manifest.xml "$mf"
+done
+if [ -f /newroot/vendor/etc/vintf/manifest_lahaina.xml ]; then
+    $BB awk '
+        /<hal / { in_hal=1; buf=$0 "\n"; next }
+        in_hal {
+            buf = buf $0 "\n"
+            if (/<\/hal>/) {
+                in_hal=0
+                if (buf !~ /android\.hardware\.(gatekeeper|keymaster|identity|camera\.provider)/) {
+                    printf "%s", buf
+                }
+                buf=""
+            }
+            next
+        }
+        { print }
+    ' /newroot/vendor/etc/vintf/manifest_lahaina.xml > /dev/.kexec_ovl/manifest_lahaina.xml
+    $BB chmod 644 /dev/.kexec_ovl/manifest_lahaina.xml
+    $BB mount --bind /dev/.kexec_ovl/manifest_lahaina.xml /newroot/vendor/etc/vintf/manifest_lahaina.xml
+fi
 
 # Surgically patch system init.rc in RAM to skip blocking update_verifier_nonencrypted
 if [ -f /newroot/system/etc/init/hw/init.rc ]; then
