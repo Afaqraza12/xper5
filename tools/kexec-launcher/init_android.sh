@@ -231,27 +231,33 @@ if [ -f /newroot/system/etc/init/hw/init.rc ]; then
     $BB mount --bind /dev/.kexec_ovl/init.rc /newroot/system/etc/init/hw/init.rc
 fi
 
-# Surgically patch init.qcom.rc & init.target.rc in RAM:
-# - Prevent warm-kexec DSP/NPU/CVP cold-boot PIL collisions
+# Surgically patch init.qcom.rc, init.qti.kernel.rc, init.target.rc, and init.vendor.sensors.rc in RAM:
+# - Prevent warm-kexec DSP/NPU/CVP/modem cold-boot PIL collisions (already hyp_assigned by stock!)
 # - Prevent wait_for_keymaster blocking mount_all --late (/data on /dev/nbd1)
 # - Prevent rw spunvm mount (Iron Rule)
-if [ -f /newroot/vendor/etc/init/hw/init.qcom.rc ]; then
-    $BB sed \
-        -e 's|^\([[:space:]]*write /sys/kernel/boot_adsp/boot 1\)|#kexec \1|' \
-        -e 's|^\([[:space:]]*write /sys/kernel/boot_cdsp/boot 1\)|#kexec \1|' \
-        -e 's|^\([[:space:]]*write /sys/devices/virtual/npu/msm_npu/boot 1\)|#kexec \1|' \
-        -e 's|^\([[:space:]]*write /sys/devices/virtual/cvp/cvp/boot 1\)|#kexec \1|' \
-        /newroot/vendor/etc/init/hw/init.qcom.rc > /dev/.kexec_ovl/init.qcom.rc
-    $BB mount --bind /dev/.kexec_ovl/init.qcom.rc /newroot/vendor/etc/init/hw/init.qcom.rc
-fi
-if [ -f /newroot/vendor/etc/init/hw/init.target.rc ]; then
-    $BB sed \
-        -e 's|^\([[:space:]]*exec_start wait_for_keymaster\)|#kexec \1|' \
-        -e 's|^\([[:space:]]*wait /dev/block/bootdevice/by-name/spunvm\)|#kexec \1|' \
-        -e 's|^\([[:space:]]*mount vfat /dev/block/bootdevice/by-name/spunvm\)|#kexec \1|' \
-        /newroot/vendor/etc/init/hw/init.target.rc > /dev/.kexec_ovl/init.target.rc
-    $BB mount --bind /dev/.kexec_ovl/init.target.rc /newroot/vendor/etc/init/hw/init.target.rc
-fi
+for vrc in \
+    /newroot/vendor/etc/init/hw/init.qcom.rc \
+    /newroot/vendor/etc/init/hw/init.qti.kernel.rc \
+    /newroot/vendor/etc/init/hw/init.target.rc \
+    /newroot/vendor/etc/init/init.vendor.sensors.rc; do
+    if [ -f "$vrc" ]; then
+        bname=$($BB basename "$vrc")
+        $BB sed \
+            -e 's|^\([[:space:]]*write /sys/kernel/boot_adsp/boot 1\)|#kexec \1|' \
+            -e 's|^\([[:space:]]*write /sys/kernel/boot_cdsp/boot 1\)|#kexec \1|' \
+            -e 's|^\([[:space:]]*write /sys/kernel/boot_slpi/boot 1\)|#kexec \1|' \
+            -e 's|^\([[:space:]]*write /sys/devices/virtual/npu/msm_npu/boot 1\)|#kexec \1|' \
+            -e 's|^\([[:space:]]*write /sys/devices/virtual/cvp/cvp/boot 1\)|#kexec \1|' \
+            -e 's|^\([[:space:]]*exec_start wait_for_keymaster\)|#kexec \1|' \
+            -e 's|^\([[:space:]]*wait /dev/block/bootdevice/by-name/spunvm\)|#kexec \1|' \
+            -e 's|^\([[:space:]]*mount vfat /dev/block/bootdevice/by-name/spunvm\)|#kexec \1|' \
+            -e 's|^\(service vendor\.per_mgr .*\)|\1\n    disabled|' \
+            -e 's|^\(service vendor\.per_proxy .*\)|\1\n    disabled|' \
+            -e 's|^\([[:space:]]*start vendor\.per_proxy\)|#kexec \1|' \
+            "$vrc" > "/dev/.kexec_ovl/$bname"
+        $BB mount --bind "/dev/.kexec_ovl/$bname" "$vrc"
+    fi
+done
 
 log "All filesystems & Iron-Rule overlays mounted! Waiting for /dev/.kexec_go (COM4 / telnet 192.168.7.2:2323 LIVE)..."
 led 0 255 0
