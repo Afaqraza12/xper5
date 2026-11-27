@@ -190,6 +190,7 @@ void watchdog_bite(int when)
 EXPORT_SYMBOL(watchdog_bite);
 
 extern void __iomem *kexec_mb_base;
+extern int kexec_wdt_diag_secs;
 
 static inline void kexec_mb_write(unsigned int off, u64 val)
 {
@@ -287,17 +288,27 @@ void machine_kexec(struct kimage *kimage)
 		cur_el, tcr_val, (tcr_val >> 7) & 1, sctlr_val, (sctlr_val >> 19) & 1);
        watchdog_bite(1);
 
-       /* Reprogram Gunyah hh-watchdog (disable -> set 20s/22s -> re-enable -> pet)
-        * so guest boots cleanly past t=0.894s (when using live_pdx214_nowdt.dtb)
-        * and automatically warm-resets at 22s with full guest console-ramoops-0!
+       /* Configure Gunyah hh-watchdog before handover:
+        *   wdt_diag_secs == 0 (default): disable WDT cleanly so the guest
+        *     kernel's own qcom,hh-watchdog driver enables and pets it forever.
+        *   wdt_diag_secs > 0: arm an N-second diagnostic warm-reset timer
+        *     (use with --diag-wdt DTB) to auto-capture console-ramoops-0.
         */
        {
 	       struct arm_smccc_res wdt_res;
 	       arm_smccc_1_1_smc(HH_VIRT_WDT_CONTROL, 2, &wdt_res);
-	       arm_smccc_1_1_smc(HH_VIRT_WDT_SET_TIME, 20000, 22000, &wdt_res);
-	       arm_smccc_1_1_smc(HH_VIRT_WDT_CONTROL, 3, &wdt_res);
-	       arm_smccc_1_1_smc(HH_VIRT_WDT_PET, 0, &wdt_res);
-	       pr_emerg("kexec_mod: hh-watchdog 22s diagnostic timer armed a0=0x%lx\n", wdt_res.a0);
+	       if (kexec_wdt_diag_secs > 0) {
+		       u32 bite_ms = (u32)kexec_wdt_diag_secs * 1000U;
+		       u32 bark_ms = (bite_ms > 2000U) ? (bite_ms - 2000U) : (bite_ms / 2U);
+		       arm_smccc_1_1_smc(HH_VIRT_WDT_SET_TIME, bark_ms, bite_ms, &wdt_res);
+		       arm_smccc_1_1_smc(HH_VIRT_WDT_CONTROL, 3, &wdt_res);
+		       arm_smccc_1_1_smc(HH_VIRT_WDT_PET, 0, &wdt_res);
+		       pr_emerg("kexec_mod: hh-watchdog %ds diagnostic timer armed a0=0x%lx\n",
+				kexec_wdt_diag_secs, wdt_res.a0);
+	       } else {
+		       pr_emerg("kexec_mod: hh-watchdog disabled for permanent guest boot a0=0x%lx\n",
+				wdt_res.a0);
+	       }
        }
 
        local_daif_mask();

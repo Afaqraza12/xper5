@@ -25,6 +25,10 @@ MODULE_VERSION("1.1");
 #include <linux/io.h>
 #include <linux/kobject.h>
 #include <linux/sysfs.h>
+#include <linux/mm.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/sched.h>
 
 static int detect_el2 = 0;
 module_param(detect_el2, int, 0);
@@ -35,6 +39,12 @@ static int shim_hyp = 0;
 module_param(shim_hyp, int, 0);
 MODULE_PARM_DESC(shim_hyp,
 		 "Shim the HYP_SOFT_RESTART call for EL2 mode (default = 0)");
+
+int kexec_wdt_diag_secs = 0;
+module_param_named(wdt_diag_secs, kexec_wdt_diag_secs, int, 0644);
+MODULE_PARM_DESC(wdt_diag_secs,
+		 "0 = disable Gunyah WDT for permanent guest boot (default); >0 = arm N-second diagnostic warm-reset timer");
+EXPORT_SYMBOL_GPL(kexec_wdt_diag_secs);
 
 #define KEXEC_MB_PHYS 0xffcf0000ULL
 
@@ -139,6 +149,60 @@ static ssize_t kexec_debug_log_store(struct kobject *kobj, struct kobj_attribute
 
 static struct kobj_attribute kexec_debug_log_attr = __ATTR_RW(kexec_debug_log);
 
+#define KEXEC_SECURE_PAGE_MAGIC 0xEEEEEEEEUL
+#define KEXEC_SCAN_PFN_START    0x80000UL   /* 0x80000000 */
+#define KEXEC_SCAN_PFN_END      0x280000UL  /* 0x280000000 (8GB SM8350 DRAM end) */
+
+static int kexec_secure_pages_show(struct seq_file *m, void *v)
+{
+	unsigned long pfn;
+	unsigned long total_pages = 0;
+	unsigned long total_runs = 0;
+	unsigned long run_start = 0;
+	unsigned long run_pages = 0;
+
+	for (pfn = KEXEC_SCAN_PFN_START; pfn < KEXEC_SCAN_PFN_END; pfn++) {
+		bool is_sec = false;
+
+		if ((pfn & 0xffffUL) == 0)
+			cond_resched();
+
+		if (pfn_valid(pfn)) {
+			struct page *pg = pfn_to_page(pfn);
+			if (page_private(pg) == KEXEC_SECURE_PAGE_MAGIC)
+				is_sec = true;
+		}
+
+		if (is_sec) {
+			if (run_pages == 0)
+				run_start = pfn;
+			run_pages++;
+			total_pages++;
+		} else if (run_pages > 0) {
+			seq_printf(m, "0x%016llx 0x%016llx %lu\n",
+				   (u64)run_start << PAGE_SHIFT,
+				   (u64)run_pages << PAGE_SHIFT,
+				   run_pages);
+			total_runs++;
+			run_pages = 0;
+		}
+	}
+
+	if (run_pages > 0) {
+		seq_printf(m, "0x%016llx 0x%016llx %lu\n",
+			   (u64)run_start << PAGE_SHIFT,
+			   (u64)run_pages << PAGE_SHIFT,
+			   run_pages);
+		total_runs++;
+	}
+
+	seq_printf(m, "# total_secure_pages=%lu (%lu KB) total_runs=%lu\n",
+		   total_pages, (total_pages * PAGE_SIZE) >> 10, total_runs);
+	return 0;
+}
+
+static struct proc_dir_entry *kexec_secure_pages_proc;
+
 static int __init
 kexecmod_arm64_init(void)
 {
@@ -170,6 +234,12 @@ kexecmod_arm64_init(void)
 		pr_warn("Failed to create /sys/kernel/kexec_debug_log\n");
 	}
 
+	kexec_secure_pages_proc = proc_create_single("kexec_secure_pages", 0444, NULL,
+						     kexec_secure_pages_show);
+	if (!kexec_secure_pages_proc) {
+		pr_warn("Failed to create /proc/kexec_secure_pages\n");
+	}
+
 	return 0;
 }
 
@@ -178,6 +248,10 @@ module_init(kexecmod_arm64_init)
 static void __exit
 kexecmod_arm64_exit(void)
 {
+	if (kexec_secure_pages_proc) {
+		remove_proc_entry("kexec_secure_pages", NULL);
+		kexec_secure_pages_proc = NULL;
+	}
 	sysfs_remove_file(kernel_kobj, &kexec_debug_log_attr.attr);
 	if (kexec_mb_base) {
 		iounmap(kexec_mb_base);
