@@ -17,6 +17,7 @@
 #include <linux/kexec.h>
 #include <linux/kallsyms.h>
 #include <linux/slab.h>
+#include <linux/umh.h>
 #include <asm/uaccess.h>
 #include <asm/virt.h>
 
@@ -39,6 +40,8 @@ static void (*kernel_restart_prepare_ptr)(char*);
 static void (*migrate_to_reboot_cpu_ptr)(void);
 static void (*cpu_hotplug_enable_ptr)(void);
 static int (*freeze_processes_ptr)(void);
+static void (*device_shutdown_ptr)(void);
+static int (*usermodehelper_disable_ptr)(enum umh_disable_depth depth);
 
 void machine_shutdown(void)
 {
@@ -67,6 +70,19 @@ int kexec_freeze_userspace(void)
 		return -ENOENT;
 	}
 	return freeze_processes_ptr();
+}
+
+void kexec_device_shutdown(void)
+{
+	if (usermodehelper_disable_ptr)
+		usermodehelper_disable_ptr(UMH_DISABLED);
+	if (device_shutdown_ptr) {
+		pr_emerg("kexec_mod: calling device_shutdown() directly (bypassing qcom_dload_reboot)\n");
+		device_shutdown_ptr();
+	} else {
+		pr_warn("device_shutdown not resolved, falling back to kernel_restart_prepare(\"panic\")\n");
+		kernel_restart_prepare("panic");
+	}
 }
 
 static void *ksym(const char *name)
@@ -100,6 +116,11 @@ int kexec_compat_load()
 		pr_info("resolved freeze_processes at %p\n", freeze_processes_ptr);
 	else
 		pr_warn("could not resolve freeze_processes\n");
+
+	device_shutdown_ptr = ksym("device_shutdown");
+	usermodehelper_disable_ptr = ksym("__usermodehelper_disable");
+	pr_info("resolved device_shutdown=%p __usermodehelper_disable=%p\n",
+		device_shutdown_ptr, usermodehelper_disable_ptr);
 
 	if (!(machine_shutdown_ptr = ksym("machine_shutdown"))
 	    || !(migrate_to_reboot_cpu_ptr = ksym("migrate_to_reboot_cpu"))

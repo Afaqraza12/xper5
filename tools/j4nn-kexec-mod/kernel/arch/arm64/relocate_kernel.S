@@ -146,6 +146,18 @@ ENTRY(arm64_relocate_new_kernel)
 	dsb	sy
 
 2:
+	/* Install physical VBAR_EL1 vector table at control_code_page + 0x800
+	 * so any exception during copy_page, purgatory, or guest head.S (MMU off)
+	 * logs ESR/ELR/FAR/SPSR/SCTLR directly into uncached 0xffcf0000 instead
+	 * of double-faulting into the old kernel's unmapped virtual VBAR_EL1.
+	 */
+	adr	x9, .Lkexec_vectors
+	msr	vbar_el1, x9
+	isb
+	mrs	x9, cpacr_el1
+	str	x9, [x25, #88]
+	dsb	sy
+
 	/* Check if the new image needs relocation. */
 	tbnz	x16, IND_DONE_BIT, .Ldone
 
@@ -163,6 +175,8 @@ ENTRY(arm64_relocate_new_kernel)
 
 	/*
 	 * Direct copy page in physical memory.
+	 * (Destination segments were already cleaned/invalidated to PoC by
+	 * kexec_segment_flush() while MMU+caches were enabled.)
 	 */
 	mov	x20, x13
 	mov	x21, x12
@@ -222,6 +236,52 @@ ENTRY(arm64_relocate_new_kernel)
 ENDPROC(arm64_relocate_new_kernel)
 
 .ltorg
+
+/*
+ * 2048-byte aligned physical EL1 exception vector table inside control_code_page
+ * (offset 0x800 .. 0xfff). Each of the 16 vector slots writes its slot ID
+ * (0xbad00000 | idx) + ESR_EL1/ELR_EL1/FAR_EL1/SPSR_EL1/SCTLR_EL1 to 0xffcf0000.
+ */
+.macro kexec_vec idx
+	.org	0x800 + (\idx * 0x80)
+	movz	x25, #0x0000
+	movk	x25, #0xffcf, lsl #16
+	movz	x26, #(\idx)
+	movk	x26, #0xbad0, lsl #16
+	str	x26, [x25, #8]
+	mrs	x26, esr_el1
+	str	x26, [x25, #96]
+	mrs	x26, elr_el1
+	str	x26, [x25, #104]
+	mrs	x26, far_el1
+	str	x26, [x25, #112]
+	mrs	x26, spsr_el1
+	str	x26, [x25, #120]
+	mrs	x26, sctlr_el1
+	str	x26, [x25, #128]
+	dsb	sy
+99:	wfe
+	b	99b
+.endm
+
+.org	0x800
+.Lkexec_vectors:
+	kexec_vec 0
+	kexec_vec 1
+	kexec_vec 2
+	kexec_vec 3
+	kexec_vec 4
+	kexec_vec 5
+	kexec_vec 6
+	kexec_vec 7
+	kexec_vec 8
+	kexec_vec 9
+	kexec_vec 10
+	kexec_vec 11
+	kexec_vec 12
+	kexec_vec 13
+	kexec_vec 14
+	kexec_vec 15
 
 .align 3	/* To keep the 64-bit values below naturally aligned. */
 

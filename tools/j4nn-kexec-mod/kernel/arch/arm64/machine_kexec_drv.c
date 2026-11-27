@@ -45,41 +45,56 @@ static ssize_t kexec_debug_log_show(struct kobject *kobj, struct kobj_attribute 
 {
 	void __iomem *mb = kexec_mb_base;
 	u64 magic, step, target, dtb, pages, sctlr_orig, sctlr_new, cur_el;
-	u64 tcr_el1, ttbr0_el1, tramp_pa;
+	u64 tcr_el1, ttbr0_el1, tramp_pa, cpacr_el1;
+	u64 esr_el1, elr_el1, far_el1, spsr_el1, fault_sctlr;
 
 	if (!mb)
 		return sprintf(buf, "[-] kexec_mb_base (0x%llx) not mapped\n", KEXEC_MB_PHYS);
 
 	dsb(sy);
-	magic      = readq(mb);
-	step       = readq(mb + 8);
-	target     = readq(mb + 16);
-	dtb        = readq(mb + 24);
-	pages      = readq(mb + 32);
-	sctlr_orig = readq(mb + 40);
-	sctlr_new  = readq(mb + 48);
-	cur_el     = readq(mb + 56);
-	tcr_el1    = readq(mb + 64);
-	ttbr0_el1  = readq(mb + 72);
-	tramp_pa   = readq(mb + 80);
+	magic       = readq(mb);
+	step        = readq(mb + 8);
+	target      = readq(mb + 16);
+	dtb         = readq(mb + 24);
+	pages       = readq(mb + 32);
+	sctlr_orig  = readq(mb + 40);
+	sctlr_new   = readq(mb + 48);
+	cur_el      = readq(mb + 56);
+	tcr_el1     = readq(mb + 64);
+	ttbr0_el1   = readq(mb + 72);
+	tramp_pa    = readq(mb + 80);
+	cpacr_el1   = readq(mb + 88);
+	esr_el1     = readq(mb + 96);
+	elr_el1     = readq(mb + 104);
+	far_el1     = readq(mb + 112);
+	spsr_el1    = readq(mb + 120);
+	fault_sctlr = readq(mb + 128);
 
 	return sprintf(buf,
 		"=== KEXEC HARDWARE MAILBOX (0x%llx, uncached) ===\n"
 		"Magic:        0x%llx (%s)\n"
-		"Step:         %llu (%s)\n"
+		"Step:         0x%llx / %llu (%s)\n"
 		"CurrentEL:    0x%llx (EL%llu)\n"
 		"TCR_EL1:      0x%llx (EPD0=%llu, T0SZ=%llu)\n"
 		"TTBR0_EL1:    0x%llx\n"
 		"TrampolinePA: 0x%llx\n"
+		"CPACR_EL1:    0x%llx (FPEN=%llu)\n"
 		"SCTLR Orig:   0x%llx (M=%llu, WXN=%llu)\n"
 		"SCTLR New:    0x%llx\n"
 		"Target Entry: 0x%llx\n"
 		"DTB Address:  0x%llx\n"
 		"Pages Copied: %llu (0x%llx bytes)\n"
+		"--- Physical VBAR_EL1 Exception Trap ---\n"
+		"ESR_EL1:      0x%llx (EC=0x%llx, ISS=0x%llx)\n"
+		"ELR_EL1:      0x%llx\n"
+		"FAR_EL1:      0x%llx\n"
+		"SPSR_EL1:     0x%llx\n"
+		"Fault SCTLR:  0x%llx\n"
 		"=================================================\n",
 		KEXEC_MB_PHYS,
 		magic, (magic == 0x4b455845435f4c47ULL) ? "VALID KEXEC_LG" : "INVALID / UNWRITTEN",
-		step, (step == 1)  ? "Step 1: Entered machine_kexec()" :
+		step, step,
+		      (step == 1)  ? "Step 1: Entered machine_kexec()" :
 		      (step == 2)  ? "Step 2: Trampoline copied, idmap populated, caches flushed" :
 		      (step == 3)  ? "Step 3: local_daif_mask() done, sysregs captured" :
 		      (step == 4)  ? "Step 4: kexec_idmap_install() done (TTBR0 switched)" :
@@ -94,14 +109,20 @@ static ssize_t kexec_debug_log_show(struct kobject *kobj, struct kobj_attribute 
 		      (step == 17) ? "Step 17: Relocation copy loop entered" :
 		      (step == 18) ? "Step 18: Relocation copy loop finished" :
 		      (step == 19) ? "Step 19: Immediately BEFORE br x17 (jump to purgatory/kernel)" :
+		      (step == 20) ? "Step 20: Guest Image entry reached (purgatory -> Image succeeded!)" :
+		      (step == 21) ? "Step 21: Guest head.S post-page-table/MMU checkpoint" :
+		      ((step >> 16) == 0xbad0ULL) ? "EXCEPTION CAUGHT BY PHYSICAL VBAR_EL1!" :
 		      (step == 777) ? "Step 777: CALIBRATION TEST PATTERN (survived reboot!)" : "Unknown",
 		cur_el, (cur_el >> 2) & 3,
 		tcr_el1, (tcr_el1 >> 7) & 1, tcr_el1 & 0x3f,
 		ttbr0_el1,
 		tramp_pa,
+		cpacr_el1, (cpacr_el1 >> 20) & 3,
 		sctlr_orig, sctlr_orig & 1, (sctlr_orig >> 19) & 1,
 		sctlr_new,
-		target, dtb, pages, pages * 4096);
+		target, dtb, pages, pages * 4096,
+		esr_el1, (esr_el1 >> 26) & 0x3f, esr_el1 & 0x1ffffff,
+		elr_el1, far_el1, spsr_el1, fault_sctlr);
 }
 
 static ssize_t kexec_debug_log_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)

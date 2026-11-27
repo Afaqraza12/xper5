@@ -43,4 +43,10 @@ void kexec_compat_unload(void);
  */
 int kexec_freeze_userspace(void);
 
+/**
+ * Quiesce devices directly via device_shutdown() without invoking reboot_notifier_list
+ * (avoids qcom_dload_reboot clearing warm-reset DDR retention to QCOM_DOWNLOAD_NODUMP).
+ */
+void kexec_device_shutdown(void);
+
 #endif /* LINUX_KEXEC_COMPAT_H */

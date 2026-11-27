@@ -16,6 +16,11 @@
 #include <linux/smp.h>
 #include <linux/io.h>
 #include <linux/delay.h>
+#include <linux/arm-smccc.h>
+
+#define HH_VIRT_WDT_PET \
+	ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_32, \
+			   ARM_SMCCC_OWNER_VENDOR_HYPERVISOR, 0x0007)
 
 #include <asm/cacheflush.h>
 #include <asm/cpu_ops.h>
@@ -208,6 +213,12 @@ void machine_kexec(struct kimage *kimage)
        kexec_mb_write(16, kimage->start);
        kexec_mb_write(24, 0);
        kexec_mb_write(32, 0);
+       kexec_mb_write(88, read_sysreg(cpacr_el1));
+       kexec_mb_write(96, 0);
+       kexec_mb_write(104, 0);
+       kexec_mb_write(112, 0);
+       kexec_mb_write(120, 0);
+       kexec_mb_write(128, 0);
 
        /*
 	* New cpus may have become stuck_in_kernel after we loaded the image.
@@ -253,9 +264,12 @@ void machine_kexec(struct kimage *kimage)
        /* Flush the kimage list and its buffers. */
        kexec_list_flush(kimage);
 
-       /* Flush the new image if already in place. */
-       if (kimage->head & IND_DONE)
-	       kexec_segment_flush(kimage);
+       /*
+        * Clean and invalidate all destination segment ranges to PoC before
+        * turning off the MMU/D-cache so no stale dirty cache lines from the
+        * host kernel remain in L1/L2/L3 for the secondary kernel's DRAM.
+        */
+       kexec_segment_flush(kimage);
 
        /* Step 2: Trampoline copied, idmap populated, caches flushed */
        kexec_mb_write(8, 2);
@@ -266,6 +280,13 @@ void machine_kexec(struct kimage *kimage)
        pr_emerg("Bye! CurrentEL=0x%llx TCR_EL1=0x%llx (EPD0=%llu) SCTLR_EL1=0x%llx (WXN=%llu)\n",
 		cur_el, tcr_val, (tcr_val >> 7) & 1, sctlr_val, (sctlr_val >> 19) & 1);
        watchdog_bite(1);
+
+       /* Pet Gunyah hh-watchdog right before handover for a fresh ~11s window */
+       {
+	       struct arm_smccc_res wdt_res;
+	       arm_smccc_1_1_smc(HH_VIRT_WDT_PET, 0, &wdt_res);
+	       pr_emerg("kexec_mod: hh-watchdog pet SMC a0=0x%lx\n", wdt_res.a0);
+       }
 
        local_daif_mask();
 

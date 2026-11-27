@@ -38,7 +38,6 @@
 #include <linux/compiler.h>
 #include <linux/hugetlb.h>
 #include <linux/frame.h>
-#include <linux/input/qpnp-power-on.h>
 
 #include <asm/page.h>
 #include <asm/sections.h>
@@ -676,9 +675,8 @@ int kernel_kexec(void)
 	       kexec_in_progress = true;
 	       pr_emerg("kexec_mod: [1/5] freezing userspace processes...\n");
 	       freeze_err = kexec_freeze_userspace();
-	       pr_emerg("kexec_mod: [2/5] freeze_processes returned %d; running kernel_restart_prepare(\"panic\") + PMIC WARM_RESET...\n", freeze_err);
+	       pr_emerg("kexec_mod: [2/5] freeze_processes returned %d; running kernel_restart_prepare(\"panic\")...\n", freeze_err);
 	       kernel_restart_prepare("panic");
-	       qpnp_pon_system_pwr_off(PON_POWER_OFF_WARM_RESET);
 	       pr_emerg("kexec_mod: [3/5] migrate_to_reboot_cpu...\n");
 	       migrate_to_reboot_cpu();
 
