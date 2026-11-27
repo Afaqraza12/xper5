@@ -13,14 +13,16 @@ log() {
 
 M_PROC=$($BB mount -t proc proc /proc 2>&1); RC_PROC=$?
 M_SYS=$($BB mount -t sysfs sysfs /sys 2>&1); RC_SYS=$?
-$BB mkdir -p /dev/pts /dev/shm /dev/mapper /dev/.kexec_ovl /dev/.kexec_empty_mods
+$BB mkdir -p /dev/pts /dev/shm /dev/mapper /dev/.kexec_bin /dev/.kexec_ovl /dev/.kexec_empty_mods
 $BB mount -t devpts devpts /dev/pts 2>/dev/null || true
 $BB mkdir -p /sys/kernel/config
 M_CFG=$($BB mount -t configfs none /sys/kernel/config 2>&1); RC_CFG=$?
 
-# Copy static tools into devtmpfs so they survive switch_root
-$BB cp /bin/busybox /dev/.kexec_bb && $BB chmod 755 /dev/.kexec_bb
-$BB cp /bin/nbd_client /dev/.kexec_nbd && $BB chmod 755 /dev/.kexec_nbd
+# Copy static tools into devtmpfs (keep filename "busybox" so applet dispatch works!)
+KBB=/dev/.kexec_bin/busybox
+$BB cp /bin/busybox "$KBB" && $BB chmod 755 "$KBB"
+$BB ln -sf busybox /dev/.kexec_bin/sh
+$BB cp /bin/nbd_client /dev/.kexec_bin/nbd_client && $BB chmod 755 /dev/.kexec_bin/nbd_client
 $BB cp /etc/fstab.nbd /dev/.kexec_ovl/fstab.default
 $BB touch /dev/.kexec_ovl/empty.rc
 
@@ -99,7 +101,7 @@ opt lease 86400
 lease_file /dev/.kexec_udhcpd.leases
 DHCPEOF
     $BB touch /dev/.kexec_udhcpd.leases
-    /dev/.kexec_bb udhcpd -f /dev/.kexec_udhcpd.conf >/dev/kmsg 2>&1 &
+    "$KBB" udhcpd -f /dev/.kexec_udhcpd.conf >/dev/kmsg 2>&1 &
     log "USB_IF=$USB_IF configured at 192.168.7.2/24 + udhcpd offering 192.168.7.1"
 else
     log "ERROR: No usb0/ncm0 interface appeared!"
@@ -108,16 +110,16 @@ fi
 # Spawn persistent debug root shells that survive switch_root!
 (
     $BB sleep 1
-    /dev/.kexec_bb telnetd -p 2323 -l /dev/.kexec_bb sh 2>/dev/null || true
+    "$KBB" telnetd -p 2323 -l /dev/.kexec_bin/sh 2>/dev/null || true
     if [ ! -c /dev/ttyGS0 ] && [ -r /sys/class/tty/ttyGS0/dev ]; then
         DEVNUM=$($BB cat /sys/class/tty/ttyGS0/dev)
         $BB mknod -m 666 /dev/ttyGS0 c "${DEVNUM%:*}" "${DEVNUM#*:}" 2>/dev/null || true
     fi
     if [ -c /dev/ttyGS0 ]; then
         while true; do
-            /dev/.kexec_bb stty -F /dev/ttyGS0 115200 cs8 -cstopb -parenb echo icrnl onlcr 2>/dev/null || true
-            /dev/.kexec_bb setsid /dev/.kexec_bb sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
-            /dev/.kexec_bb sleep 1
+            "$KBB" stty -F /dev/ttyGS0 115200 cs8 -cstopb -parenb echo icrnl onlcr 2>/dev/null || true
+            "$KBB" setsid /dev/.kexec_bin/sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+            "$KBB" sleep 1
         done
     fi
 ) &
@@ -139,7 +141,7 @@ while [ "$i" -lt 90 ]; do
     if [ -n "$USB_IF" ] && ! $BB ip -4 addr show dev "$USB_IF" 2>/dev/null | $BB grep -q 192.168.7.2; then
         $BB ifconfig "$USB_IF" 192.168.7.2 netmask 255.255.255.0 up 2>/dev/null || true
     fi
-    if /dev/.kexec_nbd "$NBD_HOST" "$NBD_PORT" system /dev/nbd0 >/dev/kmsg 2>&1; then
+    if /dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" system /dev/nbd0 >/dev/kmsg 2>&1; then
         NBD_OK=1
         break
     fi
@@ -148,14 +150,14 @@ done
 
 if [ "$NBD_OK" -ne 1 ]; then
     led 255 0 0
-    log "ERROR: Could not connect to PC NBD server $NBD_HOST:$NBD_PORT after 60s! Staying in debug shell."
+    log "ERROR: Could not connect to PC NBD server $NBD_HOST:$NBD_PORT after 90s! Staying in debug shell."
     while true; do $BB sleep 60; done
 fi
 
 log "Connected /dev/nbd0 (system.img)! Attaching userdata, metadata, persist..."
-/dev/.kexec_nbd "$NBD_HOST" "$NBD_PORT" userdata /dev/nbd1 >/dev/kmsg 2>&1 || log "WARN: userdata nbd1 failed"
-/dev/.kexec_nbd "$NBD_HOST" "$NBD_PORT" metadata /dev/nbd2 >/dev/kmsg 2>&1 || log "WARN: metadata nbd2 failed"
-/dev/.kexec_nbd "$NBD_HOST" "$NBD_PORT" persist  /dev/nbd3 >/dev/kmsg 2>&1 || log "WARN: persist nbd3 failed"
+/dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" userdata /dev/nbd1 >/dev/kmsg 2>&1 || log "WARN: userdata nbd1 failed"
+/dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" metadata /dev/nbd2 >/dev/kmsg 2>&1 || log "WARN: metadata nbd2 failed"
+/dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" persist  /dev/nbd3 >/dev/kmsg 2>&1 || log "WARN: persist nbd3 failed"
 
 # 4. Create strictly READ-ONLY dm-linear devices for stock vendor_a & odm_a from UFS super (/dev/sda83)
 [ -c /dev/device-mapper ] && [ ! -e /dev/mapper/control ] && $BB ln -s /dev/device-mapper /dev/mapper/control
