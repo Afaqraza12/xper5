@@ -169,12 +169,22 @@ $BB losetup -r -o 5529141248 /dev/loop1 /dev/sda83 >/dev/kmsg 2>&1 || log "ERROR
 $BB blockdev --setro /dev/loop0 2>/dev/null || true
 $BB blockdev --setro /dev/loop1 2>/dev/null || true
 
-# 5. Mount LineageOS 20 system.img (RO) + stock vendor/odm/oem (RO) + isolated NBD metadata
+# 5. Mount LineageOS 20 system.img (RO) + stock vendor/odm/oem (RO) + isolated NBD metadata/persist
+# Plus ALL standard Android 13 first_stage_init tmpfs mounts (/mnt, /apex, /linkerconfig, /debug_ramdisk, /second_stage_resources)
 $BB mount -t ext4 -o ro /dev/nbd0 /newroot || { led 255 0 0; log "ERROR: mount /dev/nbd0 failed"; while true; do $BB sleep 60; done; }
 $BB mount -t ext4 -o ro /dev/loop0 /newroot/vendor || log "ERROR: mount vendor_a failed"
 $BB mount -t ext4 -o ro /dev/loop1 /newroot/odm    || log "ERROR: mount odm_a failed"
 $BB mount -t ext4 -o ro /dev/sda66 /newroot/oem    || log "WARN: mount oem_a failed"
 $BB mount -t ext4 -o rw,noatime,nosuid,nodev /dev/nbd2 /newroot/metadata || log "WARN: mount metadata failed"
+
+$BB mount -t tmpfs -o noexec,nosuid,nodev,mode=0755,uid=0,gid=1000 tmpfs /newroot/mnt
+$BB mkdir -p /newroot/mnt/vendor /newroot/mnt/vendor/persist /newroot/mnt/product /newroot/mnt/oem
+$BB mount -t ext4 -o ro /dev/sda66 /newroot/mnt/oem 2>/dev/null || true
+$BB mount -t ext4 -o rw,noatime,nosuid,nodev /dev/nbd3 /newroot/mnt/vendor/persist || log "WARN: mount persist failed"
+$BB mount -t tmpfs -o noexec,nosuid,nodev,mode=0755,uid=0,gid=0 tmpfs /newroot/apex
+$BB mount -t tmpfs -o noexec,nosuid,nodev,mode=0755,uid=0,gid=0 tmpfs /newroot/linkerconfig
+$BB mount -t tmpfs -o noexec,nosuid,nodev,mode=0755,uid=0,gid=0 tmpfs /newroot/debug_ramdisk
+$BB mount -t tmpfs -o noexec,nosuid,nodev,mode=0755,uid=0,gid=0 tmpfs /newroot/second_stage_resources
 
 # 6. Apply Iron-Rule & USB-NBD preservation bind-mounts over /system and /vendor
 $BB mount --bind /dev/.kexec_ovl/fstab.default /newroot/vendor/etc/fstab.default
