@@ -20,19 +20,21 @@ DO_BOOT=0
 DIAG_MODE=0
 DISABLE_QMP=0
 FORCE_BAT=0
+ANDROID_MODE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --boot)        DO_BOOT=1 ;;
         --stage-only)  DO_BOOT=0 ;;
         --diag)        DIAG_MODE=1 ;;
+        --android)     ANDROID_MODE=1; INITRD="$KDIR/initrd_android.img" ;;
         --disable-qmp) DISABLE_QMP=1 ;;
         --force-bat)   FORCE_BAT=1 ;;
         --kernel)      KERNEL="$2"; shift ;;
         --initrd)      INITRD="$2"; shift ;;
         --extra-cmd)   EXTRA_CMD="$2"; shift ;;
         -h|--help)
-            echo "Usage: $0 [--stage-only|--boot] [--diag] [--disable-qmp] [--kernel PATH] [--initrd PATH]"
+            echo "Usage: $0 [--stage-only|--boot] [--diag] [--android] [--disable-qmp] [--kernel PATH] [--initrd PATH]"
             exit 0 ;;
         *)
             echo "[-] Unknown arg: $1" >&2; exit 1 ;;
@@ -79,6 +81,14 @@ else
     echo "[*] Mode: STAY-ALIVE (Gunyah WDT disabled for permanent guest boot)"
 fi
 
+# 3b. Blank stock display before snapshotting secure pages when booting
+# Prevents active SDE MDP DMA (qsmmuv500-tbu mnoc_hf_0_tbu) & late display secure allocs!
+if [ "$DO_BOOT" -eq 1 ]; then
+    echo "[*] Putting stock display to sleep (KEYCODE_SLEEP) so SDE MDP DMA idles cleanly..."
+    input keyevent 223 2>/dev/null || true
+    sleep 1
+fi
+
 # 4. Snapshot live Stage-2 non-HLOS pages & patch DTB on-device
 SEC_SNAP="/data/local/tmp/kexec_sec_snap.txt"
 cat /proc/kexec_secure_pages > "$SEC_SNAP"
@@ -90,12 +100,22 @@ DTB_FLAGS=""
 
 "$KDIR/kexec_dtb_patch" "$STOCK_DTB" "$SEC_SNAP" "$PATCHED_DTB" $DTB_FLAGS
 
-# 5. Stage kernel + DTB + initrd in RAM (strip any ramoops.* from stock cmdline)
+# 5. Stage kernel + DTB + initrd in RAM (keep full stock cmdline; COMMAND_LINE_SIZE=4096)
 BASE_CMD=$(cat /proc/cmdline | sed -E 's/ramoops\.[^ ]+//g')
+if [ "$ANDROID_MODE" -eq 1 ]; then
+    BASE_CMD=$(echo "$BASE_CMD" | sed \
+        -e 's/androidboot\.verifiedbootstate=green/androidboot.verifiedbootstate=orange/g' \
+        -e 's/androidboot\.vbmeta\.device_state=locked/androidboot.vbmeta.device_state=unlocked/g' \
+        -e 's/androidboot\.veritymode=enforcing/androidboot.veritymode=disabled/g' \
+        -e 's/androidboot\.vbmeta\.invalidate_on_error=yes/androidboot.vbmeta.invalidate_on_error=no/g')
+    BASE_CMD="$BASE_CMD androidboot.selinux=permissive"
+fi
+FULL_CMD="$BASE_CMD $EXTRA_CMD"
+echo "[*] Cmdline length: $(echo -n "$FULL_CMD" | wc -c) bytes"
 LD_PRELOAD="$KDIR/redir.so" "$KDIR/kexec" -l "$KERNEL" \
     --dtb="$PATCHED_DTB" \
     --initrd="$INITRD" \
-    --command-line="$BASE_CMD $EXTRA_CMD"
+    --command-line="$FULL_CMD"
 
 LOADED=$(cat /sys/kernel/kexec_loaded 2>/dev/null || echo 0)
 MD5_AFTER=$(cat /proc/kexec_secure_pages | md5sum | awk '{print $1}')

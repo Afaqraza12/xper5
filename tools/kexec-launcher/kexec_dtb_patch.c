@@ -277,7 +277,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    uint32_t out_sz = fdt_totalsize(fdt);
+    /* Pad totalsize to 8-byte boundary for strict ARM64 FDT alignment */
+    uint32_t packed_sz = fdt_totalsize(fdt);
+    uint32_t out_sz = (packed_sz + 7U) & ~7U;
+    if (out_sz > packed_sz) {
+        memset((uint8_t *)fdt + packed_sz, 0, out_sz - packed_sz);
+        fdt_set_totalsize(fdt, out_sz);
+    }
     FILE *fo = fopen(out_dtb, "wb");
     if (!fo || fwrite(fdt, 1, out_sz, fo) != out_sz) {
         fprintf(stderr, "[-] Failed writing %s: %s\n", out_dtb, strerror(errno));
