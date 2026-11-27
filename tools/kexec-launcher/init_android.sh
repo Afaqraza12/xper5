@@ -223,6 +223,7 @@ for rc in \
     /newroot/vendor/etc/init/vendor.semc.hardware.secd@1.1-service.rc \
     /newroot/vendor/etc/init/android.hardware.identity-service-qti.rc \
     /newroot/vendor/etc/init/android.hardware.drm@1.3-service.widevine.rc \
+    /newroot/vendor/etc/init/vendor.somc.hardware.camera.provider@1.0-service.rc \
     /newroot/vendor/etc/init/keymasterd.rc \
     /newroot/vendor/etc/init/android.hardware.keymaster@4.1-service-qti.rc \
     /newroot/vendor/etc/init/android.hardware.gatekeeper@1.0-service-qti.rc \
@@ -314,6 +315,8 @@ $BB mount --move /sys  /newroot/sys
     ticks=0
     while true; do
         ticks=$((ticks + 1))
+        # Ensure DRM/GPU/ION nodes stay 0666 so composer-service & SurfaceFlinger always open them cleanly
+        "$BB" chmod 0666 /dev/dri/card0 /dev/dri/renderD128 /dev/kgsl-3d0 /dev/ion 2>/dev/null || true
         if ! "$BB" ip -4 addr show dev usb0 2>/dev/null | "$BB" grep -q 192.168.7.2; then
             "$BB" ip addr add 192.168.7.2/24 dev usb0 2>/dev/null || true
             "$BB" ip link set usb0 up 2>/dev/null || true
@@ -330,8 +333,8 @@ $BB mount --move /sys  /newroot/sys
             /system/bin/iptables -C INPUT -i usb0 -j ACCEPT 2>/dev/null || /system/bin/iptables -I INPUT 1 -i usb0 -j ACCEPT 2>/dev/null || true
             /system/bin/iptables -C OUTPUT -o usb0 -j ACCEPT 2>/dev/null || /system/bin/iptables -I OUTPUT 1 -o usb0 -j ACCEPT 2>/dev/null || true
         fi
-        if [ "$ticks" -lt 120 ]; then
-            "$BB" usleep 500000 2>/dev/null || "$BB" sleep 1
+        if [ "$ticks" -lt 240 ]; then
+            "$BB" usleep 250000 2>/dev/null || "$BB" sleep 1
         else
             "$BB" sleep 2
         fi
