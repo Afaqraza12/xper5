@@ -17,6 +17,7 @@ $BB mkdir -p /dev/pts /dev/shm /dev/mapper /dev/.kexec_bin /dev/.kexec_ovl /dev/
 $BB mount -t devpts devpts /dev/pts 2>/dev/null || true
 $BB mkdir -p /sys/kernel/config
 M_CFG=$($BB mount -t configfs none /sys/kernel/config 2>&1); RC_CFG=$?
+M_SEL=$($BB mount -t selinuxfs selinuxfs /sys/fs/selinux 2>&1); RC_SEL=$?
 
 # Copy static tools into devtmpfs (keep filename "busybox" so applet dispatch works!)
 KBB=/dev/.kexec_bin/busybox
@@ -37,7 +38,7 @@ led 0 0 255
 log "========================================================"
 log "XPERIA 5 III KEXEC ANDROID (LINEAGEOS 20 OVER USB-NBD)"
 log "UNAME: $($BB uname -a)"
-log "MOUNTS rc: proc=$RC_PROC($M_PROC) sys=$RC_SYS($M_SYS) cfg=$RC_CFG($M_CFG)"
+log "MOUNTS rc: proc=$RC_PROC($M_PROC) sys=$RC_SYS($M_SYS) cfg=$RC_CFG($M_CFG) selinux=$RC_SEL($M_SEL)"
 log "SYS_LS: $($BB ls /sys 2>&1 | $BB tr '\n' ' ')"
 log "UDC_LS: $($BB ls -la /sys/class/udc 2>&1 | $BB tr '\n' ' ')"
 log "SSUSB:  $($BB ls /sys/devices/platform/soc/a600000.ssusb/mode 2>&1)"
@@ -159,46 +160,54 @@ log "Connected /dev/nbd0 (system.img)! Attaching userdata, metadata, persist..."
 /dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" metadata /dev/nbd2 >/dev/kmsg 2>&1 || log "WARN: metadata nbd2 failed"
 /dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" persist  /dev/nbd3 >/dev/kmsg 2>&1 || log "WARN: persist nbd3 failed"
 
-# 4. Create strictly READ-ONLY dm-linear devices for stock vendor_a & odm_a from UFS super (/dev/sda83)
-[ -c /dev/device-mapper ] && [ ! -e /dev/mapper/control ] && $BB ln -s /dev/device-mapper /dev/mapper/control
-/bin/dm_linear vendor_a /dev/sda83 8574976 2223776 >/dev/kmsg 2>&1 || log "ERROR: dm_linear vendor_a failed"
-/bin/dm_linear odm_a    /dev/sda83 10799104 3272   >/dev/kmsg 2>&1 || log "ERROR: dm_linear odm_a failed"
-$BB sleep 1
-for dm in /dev/dm-*; do
-    [ -b "$dm" ] && $BB blockdev --setro "$dm" 2>/dev/null || true
-done
+# 4. Mount strictly READ-ONLY stock vendor_a & odm_a slices from UFS super (/dev/sda83)
+# Using BusyBox losetup -r -o (zero kernel DM ioctl version sensitivity; sda83 already BLKROSET=1!)
+# vendor_a: sector 8574976 (byte 4390387712), odm_a: sector 10799104 (byte 5529141248)
+$BB losetup -r -o 4390387712 /dev/loop0 /dev/sda83 >/dev/kmsg 2>&1 || log "ERROR: losetup vendor_a failed"
+$BB losetup -r -o 5529141248 /dev/loop1 /dev/sda83 >/dev/kmsg 2>&1 || log "ERROR: losetup odm_a failed"
+$BB blockdev --setro /dev/loop0 2>/dev/null || true
+$BB blockdev --setro /dev/loop1 2>/dev/null || true
 
-# 5. Mount LineageOS 20 system.img (RO) + stock vendor/odm/oem (RO) + isolated NBD metadata/persist
+# 5. Mount LineageOS 20 system.img (RO) + stock vendor/odm/oem (RO) + isolated NBD metadata
 $BB mount -t ext4 -o ro /dev/nbd0 /newroot || { led 255 0 0; log "ERROR: mount /dev/nbd0 failed"; while true; do $BB sleep 60; done; }
-$BB mount -t ext4 -o ro /dev/dm-0 /newroot/vendor || log "ERROR: mount vendor_a failed"
-$BB mount -t ext4 -o ro /dev/dm-1 /newroot/odm    || log "ERROR: mount odm_a failed"
-$BB mount -t ext4 -o ro /dev/sda66 /newroot/oem   || log "WARN: mount oem_a failed"
+$BB mount -t ext4 -o ro /dev/loop0 /newroot/vendor || log "ERROR: mount vendor_a failed"
+$BB mount -t ext4 -o ro /dev/loop1 /newroot/odm    || log "ERROR: mount odm_a failed"
+$BB mount -t ext4 -o ro /dev/sda66 /newroot/oem    || log "WARN: mount oem_a failed"
 $BB mount -t ext4 -o rw,noatime,nosuid,nodev /dev/nbd2 /newroot/metadata || log "WARN: mount metadata failed"
-$BB mkdir -p /newroot/mnt/vendor/persist
-$BB mount -t ext4 -o rw,noatime,nosuid,nodev /dev/nbd3 /newroot/mnt/vendor/persist || log "WARN: mount persist failed"
 
-# 6. Apply Iron-Rule & USB-NBD preservation bind-mounts over stock /vendor
+# 6. Apply Iron-Rule & USB-NBD preservation bind-mounts over /system and /vendor
 $BB mount --bind /dev/.kexec_ovl/fstab.default /newroot/vendor/etc/fstab.default
 $BB mount --bind /dev/.kexec_empty_mods /newroot/vendor/lib/modules
 
-# Mask USB gadget teardown & flash-writing vendor services
+# Mask ALL system & vendor USB gadget teardown + flash-writing/bootctrl/TA services!
 for rc in \
+    /newroot/system/etc/init/hw/init.usb.configfs.rc \
+    /newroot/system/etc/init/hw/init.usb.rc \
+    /newroot/system/etc/init/usbd.rc \
     /newroot/vendor/etc/init/hw/init.qcom.usb.rc \
     /newroot/vendor/etc/init/init.sony.usb.rc \
     /newroot/vendor/etc/init/init.sony.usb.eng.rc \
     /newroot/vendor/etc/init/android.hardware.usb@1.2-service-qti.rc \
+    /newroot/vendor/etc/init/android.hardware.boot@1.1-service.rc \
     /newroot/vendor/etc/init/vendor.qti.rmt_storage.rc \
     /newroot/vendor/etc/init/vendor.somc.hardware.miscta-somc.rc \
+    /newroot/vendor/etc/init/vendor.somc.hardware.miscta@1.0-service.rc \
     /newroot/vendor/etc/init/vendor.somc.hardware.aidlmiscta-somc.rc \
     /newroot/vendor/etc/init/init.taqmi.rc \
+    /newroot/vendor/etc/init/lota.rc \
+    /newroot/vendor/etc/init/init.sony.idd.rc \
     /newroot/vendor/etc/init/vendor_flash_recovery.rc \
     /newroot/vendor/etc/init/trigger_ffu.rc \
     /newroot/vendor/etc/init/nv_updater.rc; do
     [ -f "$rc" ] && $BB mount --bind /dev/.kexec_ovl/empty.rc "$rc"
 done
 
-log "All filesystems & Iron-Rule overlays mounted! Switching root -> Android /system/bin/init selinux_setup..."
+log "All filesystems & Iron-Rule overlays mounted! Waiting for /dev/.kexec_go (COM4 / telnet 192.168.7.2:2323 LIVE)..."
 led 0 255 0
+while [ ! -f /dev/.kexec_go ]; do
+    $BB usleep 250000 2>/dev/null || $BB sleep 1
+done
+log "Trigger /dev/.kexec_go detected! Switching root -> Android /system/bin/init selinux_setup..."
 
 # Move pseudo-filesystems into /newroot and hand off PID 1 to LineageOS 20 init!
 $BB mount --move /dev  /newroot/dev
