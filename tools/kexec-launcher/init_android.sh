@@ -93,6 +93,14 @@ if [ -n "$USB_IF" ]; then
     $BB ip addr add 192.168.7.2/24 dev "$USB_IF" 2>/dev/kmsg || true
     $BB ip link set "$USB_IF" up 2>/dev/kmsg || true
     $BB ifconfig "$USB_IF" 192.168.7.2 netmask 255.255.255.0 up 2>/dev/kmsg || true
+    # Pin 192.168.7.0/24 + 192.168.7.1/32 in RT_TABLE_LOCAL (255, matched by rule 0 before netd!)
+    # and add pref 100/101 ip rules above Android netd's 10000..32000 unreachable policy rules!
+    $BB echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true
+    $BB echo 0 > "/proc/sys/net/ipv4/conf/$USB_IF/rp_filter" 2>/dev/null || true
+    $BB ip route replace 192.168.7.1/32 dev "$USB_IF" src 192.168.7.2 table 255 2>/dev/kmsg || true
+    $BB ip route replace 192.168.7.0/24 dev "$USB_IF" src 192.168.7.2 table 255 2>/dev/kmsg || true
+    $BB ip rule add pref 100 to 192.168.7.0/24 lookup 254 2>/dev/kmsg || true
+    $BB ip rule add pref 101 from 192.168.7.0/24 lookup 254 2>/dev/kmsg || true
     log "IF_ADDR: $($BB ip -4 addr show dev "$USB_IF" 2>/dev/null | $BB tr '\n' ' ')"
     cat << DHCPEOF > /dev/.kexec_udhcpd.conf
 start 192.168.7.1
@@ -104,12 +112,12 @@ lease_file /dev/.kexec_udhcpd.leases
 DHCPEOF
     $BB touch /dev/.kexec_udhcpd.leases
     "$KBB" udhcpd -f /dev/.kexec_udhcpd.conf >/dev/kmsg 2>&1 &
-    log "USB_IF=$USB_IF configured at 192.168.7.2/24 + udhcpd offering 192.168.7.1"
+    log "USB_IF=$USB_IF configured at 192.168.7.2/24 (table 255 pinned) + udhcpd offering 192.168.7.1"
 else
     log "ERROR: No usb0/ncm0 interface appeared!"
 fi
 
-# Spawn persistent debug root shells that survive switch_root!
+# Spawn persistent debug root shells (pre-switch_root COM4 + telnet :2323)
 (
     $BB sleep 1
     "$KBB" telnetd -p 2323 -l /dev/.kexec_bin/sh 2>/dev/null || true
@@ -118,7 +126,8 @@ fi
         $BB mknod -m 666 /dev/ttyGS0 c "${DEVNUM%:*}" "${DEVNUM#*:}" 2>/dev/null || true
     fi
     if [ -c /dev/ttyGS0 ]; then
-        while true; do
+        $BB echo $$ > /dev/.kexec_tty_pid
+        while [ ! -f /dev/.kexec_go ]; do
             "$KBB" stty -F /dev/ttyGS0 115200 cs8 -cstopb -parenb echo icrnl onlcr 2>/dev/null || true
             "$KBB" setsid /dev/.kexec_bin/sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
             "$KBB" sleep 1
@@ -205,6 +214,15 @@ for rc in \
     /newroot/vendor/etc/init/qseecomd.rc \
     /newroot/vendor/etc/init/vendor.qti.hardware.qseecom@1.0-service.rc \
     /newroot/vendor/etc/init/vendor.qti.hardware.soter@1.0-service.rc \
+    /newroot/vendor/etc/init/vendor.qti.hardware.qteeconnector@1.0-service.rc \
+    /newroot/vendor/etc/init/vendor.qti.hardware.secureprocessor@1.0.rc \
+    /newroot/vendor/etc/init/vendor.qti.hardware.trustedui@1.0-service-qti.rc \
+    /newroot/vendor/etc/init/vendor.qti.hardware.tui_comm@1.0-service-qti.rc \
+    /newroot/vendor/etc/init/vendor.qti.hardware.eid@1.0-service.rc \
+    /newroot/vendor/etc/init/vendor.semc.hardware.ifaa@1.0-service.rc \
+    /newroot/vendor/etc/init/vendor.semc.hardware.secd@1.1-service.rc \
+    /newroot/vendor/etc/init/android.hardware.identity-service-qti.rc \
+    /newroot/vendor/etc/init/android.hardware.drm@1.3-service.widevine.rc \
     /newroot/vendor/etc/init/keymasterd.rc \
     /newroot/vendor/etc/init/android.hardware.keymaster@4.1-service-qti.rc \
     /newroot/vendor/etc/init/android.hardware.gatekeeper@1.0-service-qti.rc \
@@ -266,27 +284,57 @@ while [ ! -f /dev/.kexec_go ]; do
 done
 log "Trigger /dev/.kexec_go detected! Switching root -> Android /system/bin/init selinux_setup..."
 
+# Hand off COM4 (/dev/ttyGS0) from pre-switch_root shell to Android-chroot shell
+if [ -r /dev/.kexec_tty_pid ]; then
+    $BB kill -9 $($BB cat /dev/.kexec_tty_pid 2>/dev/null) 2>/dev/null || true
+fi
+
 # Move pseudo-filesystems into /newroot and hand off PID 1 to LineageOS 20 init!
 $BB mount --move /dev  /newroot/dev
 $BB mount --move /proc /newroot/proc
 $BB mount --move /sys  /newroot/sys
 
 # Spawn post-switch_root Android-chroot guardian BEFORE switch_root so its root is /newroot:
-# 1) Native-root telnetd on port 2324 (direct access to Android getprop/logcat/dumpsys!)
-# 2) Keeps usb0 192.168.7.2/24 + iptables ACCEPT alive so netd never cuts off our NBD rootfs!
+# 1) Native-root telnetd on port 2324 + COM4 (/dev/ttyGS0) directly inside Android root namespace!
+# 2) Keeps usb0 192.168.7.2/24, RT_TABLE_LOCAL (255) routes, pref 100/101 ip rules, and
+#    iptables ACCEPT alive using RAM BusyBox so Android netd's "32000: unreachable" NEVER cuts off NBD!
 /newroot/dev/.kexec_bin/busybox chroot /newroot /dev/.kexec_bin/sh -c '
     BB=/dev/.kexec_bin/busybox
+    export PATH=/system/bin:/vendor/bin:/dev/.kexec_bin
     "$BB" telnetd -p 2324 -l /dev/.kexec_bin/sh 2>/dev/null || true
+    if [ -c /dev/ttyGS0 ]; then
+        (
+            while true; do
+                "$BB" stty -F /dev/ttyGS0 115200 cs8 -cstopb -parenb echo icrnl onlcr 2>/dev/null || true
+                "$BB" setsid /dev/.kexec_bin/sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+                "$BB" sleep 1
+            done
+        ) &
+    fi
+    ticks=0
     while true; do
+        ticks=$((ticks + 1))
         if ! "$BB" ip -4 addr show dev usb0 2>/dev/null | "$BB" grep -q 192.168.7.2; then
             "$BB" ip addr add 192.168.7.2/24 dev usb0 2>/dev/null || true
             "$BB" ip link set usb0 up 2>/dev/null || true
         fi
+        "$BB" ip route show table 255 2>/dev/null | "$BB" grep -q "192.168.7.1" || \
+            "$BB" ip route replace 192.168.7.1/32 dev usb0 src 192.168.7.2 table 255 2>/dev/null || true
+        "$BB" ip route show table 255 2>/dev/null | "$BB" grep -q "192.168.7.0/24" || \
+            "$BB" ip route replace 192.168.7.0/24 dev usb0 src 192.168.7.2 table 255 2>/dev/null || true
+        "$BB" ip rule show 2>/dev/null | "$BB" grep -q "192.168.7.0/24" || {
+            "$BB" ip rule add pref 100 to 192.168.7.0/24 lookup 254 2>/dev/null || true
+            "$BB" ip rule add pref 101 from 192.168.7.0/24 lookup 254 2>/dev/null || true
+        }
         if [ -x /system/bin/iptables ]; then
             /system/bin/iptables -C INPUT -i usb0 -j ACCEPT 2>/dev/null || /system/bin/iptables -I INPUT 1 -i usb0 -j ACCEPT 2>/dev/null || true
             /system/bin/iptables -C OUTPUT -o usb0 -j ACCEPT 2>/dev/null || /system/bin/iptables -I OUTPUT 1 -o usb0 -j ACCEPT 2>/dev/null || true
         fi
-        "$BB" sleep 2
+        if [ "$ticks" -lt 120 ]; then
+            "$BB" usleep 500000 2>/dev/null || "$BB" sleep 1
+        else
+            "$BB" sleep 2
+        fi
     done
 ' </dev/null >/dev/null 2>&1 &
 $BB usleep 200000 2>/dev/null || $BB sleep 1
