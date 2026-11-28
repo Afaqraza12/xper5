@@ -21,58 +21,75 @@ The goal is to make it possible to boot **different kernels and operating system
 
 ---
 
+## Quick Start (4 Root Scripts)
+
+| Script | Purpose |
+| :--- | :--- |
+| `bash root.sh` | Obtain temp root & load KernelSU-Next on Stock Android over USB ADB |
+| `bash build.sh [--with-kernel]` | *(Optional)* Rebuild all kexec LKMs, tools, initrds (and 5.4 guest kernel) from source |
+| `bash deploy.sh [--gsi-dir DIR]` | Push `/data/kexec/` files (and optionally F2FS-pin GSI images to `/data/kexec_gsi/`) |
+| `bash boot.sh --ufs \| --shell \| --android` | Dry-run stage (`--stage-only`) or boot a guest OS/kernel via `kexec -e` |
+
+---
+
 ## 1. Root on Stock Android 13
 
 You need root (`su`) on Stock Android before loading `kexec_mod*.ko`.
 
 **Option A — On-device APK:**
-1. Install [Shizuku](https://shizuku.rikka.app/), [ReSukiSU](https://github.com/resukisu/resukisu/releases), and `out/app-arm64-v8a-release.apk`.
+1. Install [Shizuku](https://shizuku.rikka.app/), [ReSukiSU](https://github.com/resukisu/resukisu/releases), and `app-arm64-v8a-release.apk` from [GitHub Releases](../../releases/latest).
 2. Start Shizuku via Wireless Debugging.
 3. Open the root app, grant Shizuku permission, and tap **One-click root**.
 
 **Option B — PC over USB ADB:**
 ```bash
-bash scripts/load_ksu.sh
+bash root.sh
 ```
+*(Automatically downloads `kernelsu.ko` and `exploit_static` from GitHub Releases into `prebuilt/root/` if not already built locally.)*
 
 ---
 
 ## 2. Booting a Custom Kernel via `kexec` (Minimal Kernel + Shell)
 
-Use this path if you only want to boot your own ARM64 Linux 5.4 kernel + BusyBox initrd in RAM.
+Compiled binaries (`Image.xperia`, `kexec_mod*.ko`, `kexec`, `redir.so`, `kexec_dtb_patch`, `f2fs_pin_check`, `busybox`, `initrd_android.img`, `initrd_shell.img`) are built automatically by GitHub Actions into [GitHub Releases (`latest`)](../../releases/latest) — `deploy.sh` downloads them into `prebuilt/kexec/` automatically if they are not already present locally.
 
-### Files Required in `/data/kexec/` on the Phone
+```bash
+# 1. Deploy to /data/kexec/ (auto-downloads latest release assets if needed; pass --kernel /path/to/Image for your own kernel):
+bash deploy.sh
 
-| File | Source |
-| :--- | :--- |
-| `kexec_mod_arm64.ko`, `kexec_mod.ko` | Built from `tools/j4nn-kexec-mod/kernel/` against stock `5.4.210-qgki` (`kheaders.tar.xz` + `Module.symvers`) using Android Clang 11 (`r383902b1`) |
-| `kexec`, `redir.so` | ARM64 `kexec-tools` patched with `tools/j4nn-kexec-mod/user/kexec-tools-2.0.29-kexec-mod.patch` and `redir.c` |
-| `kexec_dtb_patch` | Static ARM64 binary built from `tools/kexec-launcher/kexec_dtb_patch.c` (`tools/kexec-launcher/build.sh`) |
-| `boot_kexec.sh` | `tools/kexec-launcher/boot_kexec.sh` |
-| `live_pdx214.dtb` | `dts/live_pdx214.dtb` |
-| `Image.xperia` | Your guest ARM64 kernel `Image` (5.4 SM8350 `sagami`/`pdx214` config; `CONFIG_DEVTMPFS=y`, `CONFIG_KEXEC=n`, `CONFIG_USB_CONFIGFS_ACM=y`, `CONFIG_USB_CONFIGFS_NCM=y`) |
-| `initrd_shell.img` | Minimal gzipped CPIO BusyBox ramdisk that binds `a600000.dwc3` (`acm.usb0`) and writes `peripheral > /sys/devices/platform/soc/a600000.ssusb/mode` |
+# 2. Dry-run stage in RAM (verifies DTB carving and SEC_MD5 without rebooting):
+bash boot.sh --shell --stage-only
 
-### How `boot_kexec.sh` Handles Locked-Bootloader / Gunyah Quirks Automatically
+# 3. Boot guest kernel + minimal BusyBox shell (stay-alive):
+bash boot.sh --shell
+
+# Optional: 22s diagnostic warm-reset boot (auto-returns to Stock Android with /sys/fs/pstore/console-ramoops-0):
+bash boot.sh --shell --diag
+```
+
+When booted with `initrd_shell.img`, the phone enumerates over USB as a **USB Serial Device (`COMx` / `/dev/ttyACM0`)** with a root shell.
+
+### Rebuilding from Source (Optional)
+
+If you modify `kexec_mod`, the launcher/initrd tools, or the guest kernel, rebuild into `prebuilt/kexec/` using the root orchestrator or any component's own script (Linux / WSL2 with `gcc-aarch64-linux-gnu` and Clang 11):
+```bash
+# Rebuild everything:
+bash build.sh                           # LKMs, tools & both initrds
+bash build.sh --with-kernel             # + 5.4.229 guest kernel Image.xperia
+
+# Or rebuild a single component:
+bash kexec/mod/build.sh                 # kexec_mod_arm64.ko, kexec_mod.ko, redir.so
+bash kexec/launcher/build_dtb_patch.sh  # kexec_dtb_patch
+bash kexec/launcher/build_initrd_android.sh  # f2fs_pin_check, initrd_android.img
+bash kexec/launcher/build_initrd_shell.sh    # initrd_shell.img
+bash kexec/kernel/build.sh              # Image.xperia (5.4.229)
+```
+
+### What `boot_kexec.sh` Handles Automatically
 - Blanks Stock Android display (`KEYCODE_SLEEP`) so active SDE MDP DMA does not fault the guest SMMU.
 - Reads `/proc/kexec_secure_pages` (exposed by `kexec_mod_arm64.ko`) and runs `kexec_dtb_patch` to carve 2 MB-aligned holes around Gunyah Stage-2-locked pages (`SECURE_PAGE_MAGIC`) out of `/memory` and disable `qcom,ion-heap@14`.
 - Disables Gunyah virtual watchdog (`wdt_diag_secs=0`) for stay-alive boots, or arms a 22 s auto-warm-reset (`--diag`) that preserves `/sys/fs/pstore/console-ramoops-0` on reboot.
 - Strips `ramoops.*` from `/proc/cmdline` to avoid double-init crashes and appends `console=pstore-1 panic=0 nokaslr`.
-
-### Commands
-
-```sh
-# 1. Dry-run stage in RAM (verifies DTB carving and SEC_MD5 without rebooting)
-adb shell "su -c '/data/kexec/boot_kexec.sh'"
-
-# 2. Boot guest kernel + shell (stay-alive)
-adb shell "su -c '/data/kexec/boot_kexec.sh --boot'"
-
-# Optional: 22s diagnostic warm-reset boot (auto-returns to Stock Android with /sys/fs/pstore/console-ramoops-0)
-adb shell "su -c '/data/kexec/boot_kexec.sh --diag --boot'"
-```
-
-When the guest kernel boots with `initrd_shell.img`, the phone enumerates over USB as a **USB Serial Device (`COMx` / `/dev/ttyACM0`)** with a root shell.
 
 ---
 
@@ -85,22 +102,13 @@ LineageOS 20.0 (`arm64_bvN`, Android 13) can boot **completely standalone from i
 Stock `/data` (`/dev/block/dm-41` on `sda84`) uses hardware `dm-default-key` (`aes-xts-plain64`, `wrappedkey_v0`). `kexec_mod_arm64.ko` reads the live per-boot ephemeral HWKM wrapped key from `/proc/kexec_dm_key` into a RAM-only `tmpfs` initrd overlay (never written to disk), and `init_android.sh` recreates `dm-default-key` + `dm-linear` over pinned F2FS extents (`F2FS_IOC_SET_PIN_FILE`) natively via Qualcomm HWKM (no `qseecomd` needed).
 
 **One-time setup (on Stock Android with `su`):**
-1. Build and push `initrd_android.img`, `boot_kexec.sh`, `f2fs_pin_check`, `busybox`, and updated `kexec_mod_arm64.ko` to `/data/kexec/`:
+1. Prepare `system.img` (LineageOS 20.0 `arm64_bvN` raw ext4), `userdata.img`, `metadata.img`, and `persist.img` on PC (run `bash kexec/launcher/prep_gsi_tools.sh /path/to/gsi` to generate empty ext4 `userdata`/`metadata`/`persist` images).
+2. Deploy `/data/kexec/` AND push/F2FS-pin all 4 images into unencrypted `/data/kexec_gsi/` in one command (enforces ≥ 10 GiB free headroom on Stock `/data`, pins via `F2FS_IOC_SET_PIN_FILE`, and verifies zero holes/`fscrypt` extents):
    ```bash
-   bash tools/kexec-launcher/build_initrd_android.sh
+   bash deploy.sh --gsi-dir /path/to/gsi --stage-ufs
    ```
-2. Create a top-level **unencrypted** `/data/kexec_gsi/` directory (do **not** use `/data/local/tmp/`, which is `fscrypt`-encrypted) and stage your 4 ext4 images (`system.img`, `userdata.img`, `metadata.img`, `persist.img`) using `f2fs_pin_check copy` (enforces ≥ 10 GiB free headroom on Stock `/data`, pins before writing, and verifies zero holes/unwritten/`fscrypt` extents):
-   ```sh
-   su -c 'mkdir -p /data/kexec_gsi'
-   # For each of system, userdata, metadata, persist (after pushing to /data/local/tmp/<name>.img):
-   su -c '/data/kexec/f2fs_pin_check copy /data/local/tmp/system.img /data/kexec_gsi/system.img 10 > /dev/null && rm -f /data/local/tmp/system.img'
-   ```
-   *(Never run `mke2fs` directly on a pinned F2FS file — format first in a temp file and copy via `f2fs_pin_check copy`.)*
-3. **Dry-run verify (optional):**
-   ```sh
-   su -c '/data/kexec/boot_kexec.sh --ufs --stage-only'
-   ```
-4. **Boot LineageOS 20.0 hands-free (works from Termux with no PC/USB cable):**
+   *(Never use `/data/local/tmp/` as final storage — it is `fscrypt`-encrypted — and never run `mke2fs` directly on a pinned F2FS file.)*
+3. **Boot LineageOS 20.0 hands-free (from PC via `bash boot.sh --ufs`, or completely untethered from Termux with no PC/USB cable):**
    ```sh
    su -c '/data/kexec/boot_kexec.sh --ufs --boot'
    ```
@@ -108,12 +116,13 @@ Stock `/data` (`/dev/block/dm-41` on `sda84`) uses hardware `dm-default-key` (`a
 
 ### Option B — PC USB-NBD Boot (Development Fallback)
 
-1. Serve `system.img` (RO), `userdata.img`, `metadata.img`, and `persist.img` on PC via NBD on `0.0.0.0:10809`.
-2. Boot into `initrd_android`:
-   ```sh
-   adb shell "su -c '/data/kexec/boot_kexec.sh --android --boot'"
+1. Serve `system.img` (RO), `userdata.img`, `metadata.img`, and `persist.img` on PC via `python3 kexec/host/nbd_server.py --dir /path/to/gsi` (listens on `0.0.0.0:10809`).
+2. Optional live `/dev/kmsg` capture on PC: `python3 kexec/host/kmsg_receiver.py`.
+3. Boot into `initrd_android`:
+   ```bash
+   bash boot.sh --android
    ```
-3. Connect via `telnet 192.168.7.2:2323` (or USB serial) and run `touch /dev/.kexec_go`. Post-boot root shell stays on `telnet 192.168.7.2:2324`.
+4. Connect via `telnet 192.168.7.2:2323` (or `python3 kexec/host/telnet_exec.py`) and run `touch /dev/.kexec_go`. Post-boot root shell stays on `telnet 192.168.7.2:2324`.
 
 ---
 
@@ -143,26 +152,36 @@ Status legend: **Yes** = verified working, **No** = not working / masked in curr
 
 ---
 
-## 5. Key Directories
+## 5. Project Layout
 
 ```text
 xper5/
-├── exploit/                 # Temporary root exploit source
-├── out/                     # One-click root APK & KernelSU LKM
-├── scripts/                 # PC ADB root loader & symbol resolver
-├── dts/live_pdx214.dtb      # Live stock device tree blob
-├── tools/
-│   ├── j4nn-kexec-mod/      # ARM64 kexec kernel module & kexec-tools patches
-│   ├── kexec-launcher/      # boot_kexec.sh, kexec_dtb_patch.c, init_android.sh, nbd_client.c
-│   └── kspatch/             # On-device ELF symbol rebaser
-├── kallsyms.gz              # Reference stock kernel symbols
-├── kernel_config            # Stock kernel config
-├── kheaders.tar.xz          # Live device kernel headers
-└── Module.symvers           # Stock symbol versions
+├── root.sh                     # [1] Root Stock Android over USB ADB
+├── build.sh                    # [2] Rebuild all kexec components from source
+├── deploy.sh                   # [3] Deploy /data/kexec/ (+ optional --gsi-dir pinning)
+├── boot.sh                     # [4] Stage or boot guest OS/kernel over USB ADB
+│
+├── kexec/
+│   ├── mod/                    # ARM64 kexec kernel module (j4nn-kexec-mod), build.sh & load_kexec.sh
+│   ├── kernel/                 # Guest 5.4 warm-kexec patch, apply_guest_config.sh & build.sh
+│   ├── launcher/               # On-device boot_kexec.sh, C sources (src/), initrd sources (initrd/) & build scripts
+│   └── host/                   # PC helpers: nbd_server.py, kmsg_receiver.py, telnet_exec.py, com_exec.ps1
+├── root/
+│   ├── exploit/                # Temporary root exploit source, static binary, deploy_sog05.sh & post_exploit.sh
+│   ├── apk/                    # One-click Shizuku root APK source
+│   ├── kspatch/                # On-device ELF symbol rebaser
+│   └── ksu/                    # KernelSU loader (load_ksu.sh), patch_ksu.py & resolve_symbols.py
+├── device/
+│   └── sog05-5.4.210/          # Stock live_pdx214.dtb, kallsyms.gz, kernel_config, kheaders.tar.xz, Module.symvers
+├── prebuilt/                   # [gitignored] Local build output or auto-downloaded GitHub Release assets
+└── legacy/
+    ├── ghostboot/              # Original GhostBoot / GhostDisplay / X11 scripts
+    ├── dsu/                    # Original DSU deployer & simg2img.py
+    └── kexec-v1/               # Early baseline kexec staging scripts
 ```
 
 ## Credits & License
 
-- Original `xper5` root & KernelSU-Next LKM pipeline: [Afaqraza12/xper5](https://github.com/Afaqraza12/xper5)
-- `kexec_mod` base: `j4nn/kexec-mod` & Fabian Mastenbroek ARM64 port
+- Original `xper5` project (root exploit pipeline, KernelSU-Next LKM, APK, GhostBoot/DSU scripts, and initial Xperia 5 III `kexec` port): [Afaqraza12/xper5](https://github.com/Afaqraza12/xper5)
+- `kexec_mod` base: [j4nn/kexec-mod](https://github.com/j4nn/kexec-mod) & Fabian Mastenbroek ARM64 port
 - License: GPL v2 (see [LICENSE](LICENSE))
