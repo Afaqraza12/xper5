@@ -1,211 +1,156 @@
-# GhostLock SOG05 — KernelSU-Next LKM & One-Click Root
+# xper5 — Volatile Root & In-Memory `kexec` for Sony Xperia 5 III (`SOG05` / `pdx214`)
 
-[![Build SOG05 one-click APK](https://github.com/Afaqraza12/xper5/actions/workflows/build-apk.yml/badge.svg)](https://github.com/Afaqraza12/xper5/actions/workflows/build-apk.yml)
-[![Build KernelSU LKM (5.4)](https://github.com/Afaqraza12/xper5/actions/workflows/build-ksu.yml/badge.svg)](https://github.com/Afaqraza12/xper5/actions/workflows/build-ksu.yml)
-[![Build exploit](https://github.com/Afaqraza12/xper5/actions/workflows/build.yml/badge.svg)](https://github.com/Afaqraza12/xper5/actions/workflows/build.yml)
-[![License: GPL v2](https://img.shields.io/badge/License-GPL%20v2-blue.svg)](LICENSE)
-[![Platform: Android 13](https://img.shields.io/badge/Android-13%20(Tiramisu)-green.svg)]()
-[![Kernel: 5.4.210-qgki](https://img.shields.io/badge/Kernel-5.4.210--qgki-orange.svg)]()
+Temporary **KernelSU-Next** LKM root and **in-memory `kexec` handover** (`kexec_mod`) for bootloader-locked Sony Xperia 5 III (`SM8350` / Android 13 stock kernel `5.4.210-qgki`).
 
-> Fully autonomous, pure **KernelSU-Next** loadable kernel module (LKM) root solution and **standalone on-device 1-Click APK loader** for the **Sony Xperia 5 III (SOG05 / pdx214)** on Android 13 without requiring bootloader unlocking or a PC after reboot.
+Everything runs in RAM. Physical UFS partitions are never modified; holding **Power + Vol Up** (~10 s) always cold-reboots back to Stock Android.
 
----
+## Target
 
-## 📱 Target Specifications
-
-| Parameter | Specification |
+| Item | Value |
 | :--- | :--- |
-| **Device Model** | Sony Xperia 5 III (`SOG05` / `pdx214` / `SO-53B` / `XQ-BQ42`) |
-| **SoC** | Qualcomm Snapdragon 888 5G (`SM8350` / `lahaina`) |
-| **Firmware Build** | KDDI `61.2.D.0.153` (Android 13) |
-| **Stock Kernel** | `5.4.210-qgki-g55a0c74ba38a` (`aarch64`) |
-| **KernelSU Version** | KernelSU-Next `v4.1.0` (Code `34678`) |
-| **Supported Managers** | [ReSukiSU / BakaSU](https://github.com/resukisu/resukisu) (`com.resukisu.resukisu`), OriginSU, KernelSU |
+| Device | Sony Xperia 5 III (`SOG05` / `pdx214`, `SM8350` Snapdragon 888) |
+| Stock Kernel | `5.4.210-qgki-g55a0c74ba38a` (`aarch64`, Android 13) |
+| Bootloader | Locked (`Bootloader unlock allowed: No`) |
+| Hypervisor | Qualcomm Gunyah (EL2) — `kexec` runs at EL1 with live Stage-2 memory carving |
+
+## Safety Notes
+
+- **Back up critical partitions to PC first** (read-only): `ta`, `modemst1`, `modemst2`, `persist`, `fsc`, `fsg`.
+- **Keep battery > 50% and phone cool** before running `kexec -e`.
+- **Recovery:** Hold **Power + Vol Up** (~10 s) to return to untouched Stock Android.
 
 ---
 
-## ✨ Features & Breakthroughs
+## 1. Root on Stock Android 13
 
-- ⚡ **100% On-Device One-Click Root**:
-  - Load KernelSU directly from the phone using the bundled Android app driven by **Shizuku UserService**.
-  - **Zero PC dependency** after reboots — pair Shizuku over Wireless Debugging and tap *"One-click root"*.
-- 🧩 **Native Dynamic Symbol Rebasing (`kspatch`)**:
-  - High-performance, statically linked ARM64 ELF tool replaces external Python scripts.
-  - Dynamically calculates the live boot KASLR slide and rebases all 34 unexported kernel symbols (`do_mount`, `selinux_state`, `ksys_umount`, `task_work_add`, etc.) from `SHN_UNDEF` to `SHN_ABS` on the fly.
-- 🛡️ **Full ReSukiSU Manager Compatibility**:
-  - **No Red Banner**: Kernel reports version `34678` (`v4.1.0`), matching modern ReSukiSU manager expectations.
-  - **No SECCOMP Signal 31 Crashes**: Auto-crowns the manager UID in the kernel (`ksu_manager_appid=10419`), disabling Zygote SECCOMP restrictions before `libksud.so` executes.
-  - **App Profile Version 2 Auto-Migration**: Automatically transforms incoming v2 profile structures into kernel-native v4 profiles, preventing *"Failed to update app profile"* errors when toggling Superuser permissions.
-- 🧹 **Zero Magisk Remnants**:
-  - Cleaned of all Magisk daemons, socket shims, and conflicting selinux rules. Pure KernelSU root environment.
+You need root (`su`) on Stock Android before loading `kexec_mod*.ko`.
 
----
+**Option A — On-device APK:**
+1. Install [Shizuku](https://shizuku.rikka.app/), [ReSukiSU](https://github.com/resukisu/resukisu/releases), and `out/app-arm64-v8a-release.apk`.
+2. Start Shizuku via Wireless Debugging.
+3. Open the root app, grant Shizuku permission, and tap **One-click root**.
 
-## 🏗️ Architecture & Pipeline
-
-```
-                     ┌──────────────────────────────────────────────┐
-                     │          Device Boot (Stock Kernel)          │
-                     └──────────────────────┬───────────────────────┘
-                                            │
-               ┌────────────────────────────┴────────────────────────────┐
-               ▼                                                         ▼
-    ┌──────────────────────┐                                  ┌──────────────────────┐
-    │  Option A: Mobile    │                                  │  Option B: PC ADB    │
-    │  (SOG05 Root App)    │                                  │  (scripts/load_ksu)  │
-    └──────────┬───────────┘                                  └──────────┬───────────┘
-               │                                                         │
-  Connect Shizuku (UID 2000)                                   Execute deploy_sog05.sh
-  Extract libgl.so, libkspatch.so                              Push exploit to /data/local/tmp
-               │                                                         │
-               ├────────────────────────────┬────────────────────────────┘
-                                            │
-                                            ▼
-                    ┌────────────────────────────────────────────────┐
-                    │  1. Gain Temporary Root (GhostLock CVE)        │
-                    │     Spawns background root su server daemon    │
-                    └───────────────────────┬────────────────────────┘
-                                            │
-                                            ▼
-                    ┌────────────────────────────────────────────────┐
-                    │  2. Hardware Perf Counter KASLR Leak           │
-                    │     Discovers live boot kernel text_base       │
-                    └───────────────────────┬────────────────────────┘
-                                            │
-                                            ▼
-                    ┌────────────────────────────────────────────────┐
-                    │  3. Dynamic Symbol Patcher (kspatch)           │
-                    │     Calculates slide: live_addr - ref_addr     │
-                    │     Patches 34 SHN_ABS symbols into .ko        │
-                    └───────────────────────┬────────────────────────┘
-                                            │
-                                            ▼
-                    ┌────────────────────────────────────────────────┐
-                    │  4. Insert KernelSU-Next LKM Module            │
-                    │     su -c 'insmod kernelsu_live.ko'            │
-                    │     Mounts /data/adb/ksu, hooks syscalls       │
-                    └───────────────────────┬────────────────────────┘
-                                            │
-                                            ▼
-                    ┌────────────────────────────────────────────────┐
-                    │  5. Crown Superuser Manager App                │
-                    │     Sets ksu_debug_manager_appid=10419         │
-                    │     Disables SECCOMP filter for manager        │
-                    └───────────────────────┬────────────────────────┘
-                                            │
-                                            ▼
-                    ┌────────────────────────────────────────────────┐
-                    │    Root Active! Open ReSukiSU to Grant Root    │
-                    └────────────────────────────────────────────────┘
+**Option B — PC over USB ADB:**
+```bash
+bash scripts/load_ksu.sh
 ```
 
 ---
 
-## 🚀 Quick Start Guide
+## 2. Booting a Custom Kernel via `kexec` (Minimal Kernel + Shell)
 
-### Method 1: On-Device One-Click Root (Recommended)
+Use this path if you only want to boot your own ARM64 Linux 5.4 kernel + BusyBox initrd in RAM.
 
-No computer required after initial setup!
+### Files Required in `/data/kexec/` on the Phone
 
-1. **Install Prerequisites on your phone**:
-   - Install **[Shizuku](https://shizuku.rikka.app/)** (Google Play or GitHub).
-   - Install **[ReSukiSU / BakaSU](https://github.com/resukisu/resukisu/releases)** manager APK.
-   - Install the **SOG05 Root** APK:
-     Download [`out/app-arm64-v8a-release.apk`](out/app-arm64-v8a-release.apk) or grab it from [GitHub Actions Artifacts](https://github.com/Afaqraza12/xper5/actions/workflows/build-apk.yml).
-2. **Start Shizuku**:
-   - Open Shizuku -> Start via **Wireless Debugging** (Settings -> Developer Options -> Wireless Debugging -> Pair with code).
-3. **Run 1-Click Root**:
-   - Open **SOG05 Root**.
-   - Tap **"Grant Shizuku permission"** when prompted.
-   - Tap **"One-click root"**.
-   - Watch the real-time log window complete all stages and report `SUCCESS!`.
-4. **Manage Root**:
-   - Open **ReSukiSU** and grant Superuser permissions to Termux, Root Checker, or your favorite apps!
+| File | Source |
+| :--- | :--- |
+| `kexec_mod_arm64.ko`, `kexec_mod.ko` | Built from `tools/j4nn-kexec-mod/kernel/` against stock `5.4.210-qgki` (`kheaders.tar.xz` + `Module.symvers`) using Android Clang 11 (`r383902b1`) |
+| `kexec`, `redir.so` | ARM64 `kexec-tools` patched with `tools/j4nn-kexec-mod/user/kexec-tools-2.0.29-kexec-mod.patch` and `redir.c` |
+| `kexec_dtb_patch` | Static ARM64 binary built from `tools/kexec-launcher/kexec_dtb_patch.c` (`tools/kexec-launcher/build.sh`) |
+| `boot_kexec.sh` | `tools/kexec-launcher/boot_kexec.sh` |
+| `live_pdx214.dtb` | `dts/live_pdx214.dtb` |
+| `Image.xperia` | Your guest ARM64 kernel `Image` (5.4 SM8350 `sagami`/`pdx214` config; `CONFIG_DEVTMPFS=y`, `CONFIG_KEXEC=n`, `CONFIG_USB_CONFIGFS_ACM=y`, `CONFIG_USB_CONFIGFS_NCM=y`) |
+| `initrd_shell.img` | Minimal gzipped CPIO BusyBox ramdisk that binds `a600000.dwc3` (`acm.usb0`) and writes `peripheral > /sys/devices/platform/soc/a600000.ssusb/mode` |
+
+### How `boot_kexec.sh` Handles Locked-Bootloader / Gunyah Quirks Automatically
+- Blanks Stock Android display (`KEYCODE_SLEEP`) so active SDE MDP DMA does not fault the guest SMMU.
+- Reads `/proc/kexec_secure_pages` (exposed by `kexec_mod_arm64.ko`) and runs `kexec_dtb_patch` to carve 2 MB-aligned holes around Gunyah Stage-2-locked pages (`SECURE_PAGE_MAGIC`) out of `/memory` and disable `qcom,ion-heap@14`.
+- Disables Gunyah virtual watchdog (`wdt_diag_secs=0`) for stay-alive boots, or arms a 22 s auto-warm-reset (`--diag`) that preserves `/sys/fs/pstore/console-ramoops-0` on reboot.
+- Strips `ramoops.*` from `/proc/cmdline` to avoid double-init crashes and appends `console=pstore-1 panic=0 nokaslr`.
+
+### Commands
+
+```sh
+# 1. Dry-run stage in RAM (verifies DTB carving and SEC_MD5 without rebooting)
+adb shell "su -c '/data/kexec/boot_kexec.sh'"
+
+# 2. Boot guest kernel + shell (stay-alive)
+adb shell "su -c '/data/kexec/boot_kexec.sh --boot'"
+
+# Optional: 22s diagnostic warm-reset boot (auto-returns to Stock Android with /sys/fs/pstore/console-ramoops-0)
+adb shell "su -c '/data/kexec/boot_kexec.sh --diag --boot'"
+```
+
+When the guest kernel boots with `initrd_shell.img`, the phone enumerates over USB as a **USB Serial Device (`COMx` / `/dev/ttyACM0`)** with a root shell.
 
 ---
 
-### Method 2: PC USB ADB Deployment
+## 3. Booting Android 13 (LineageOS 20.0 GSI over USB-NBD)
 
-If you prefer deploying and testing directly from your terminal over USB:
+Current Android 13 bring-up runs **LineageOS 20.0 (`arm64_bvN`, Android 13)** completely volatile over 426 Mbps USB-NCM NBD, mounting Stock `vendor_a` / `odm_a` / `oem_a` strictly read-only (`BLKROSET=1` on all `/dev/sd*`).
 
-1. Connect your Xperia 5 III via USB with **USB Debugging enabled**.
-2. Run the automated deployment script:
+### Setup & Boot
+
+1. **Guest kernel requirements:** Enable `CONFIG_BLK_DEV_NBD=y`, `CONFIG_EXT4_FS_SECURITY=y`, `CONFIG_EXT4_FS_POSIX_ACL=y`, `CONFIG_DM_SNAPSHOT=y`, plus warm-kexec fixes (`msm_qmp.c`, Adreno 660 RSCC wakeup in `adreno_a6xx_{gmu,hwsched}.c`, `gpi.c` stale channel teardown, and `subsys-pil-tz.c` SMP2P `force_stop` + `pas_shutdown` + `ignore_ssr_failure`).
+2. **Build `initrd_android.img`** and push it to `/data/kexec/initrd_android.img`:
    ```bash
-   bash scripts/load_ksu.sh
+   bash tools/kexec-launcher/build_initrd_android.sh
+   adb push initrd_android.img /data/local/tmp/
+   adb shell "su -c 'cp /data/local/tmp/initrd_android.img /data/kexec/initrd_android.img'"
    ```
-3. The script will:
-   - Check and deploy temporary root via `deploy_sog05.sh`.
-   - Leak the live boot KASLR base address.
-   - Adapt `kernelsu.ko` using `scripts/resolve_symbols.py`.
-   - Clean legacy Magisk artifacts.
-   - Insert `kernelsu.ko` into the running kernel.
-   - Crown the ReSukiSU manager app ID.
+3. **Prepare virtual disk images on your PC** (`system.img` from LineageOS 20.0 `arm64_bvN`, plus empty ext4 `userdata.img`, `metadata.img`, `persist.img`) and start an NBD server listening on `0.0.0.0:10809` exporting `system` (RO), `userdata`, `metadata`, and `persist`.
+4. **Boot into `initrd_android`:**
+   ```sh
+   adb shell "su -c '/data/kexec/boot_kexec.sh --android --boot'"
+   ```
+5. The phone enumerates as composite **USB NCM (`192.168.7.2`, DHCP leases `192.168.7.1` to PC) + USB Serial (`COMx`)**, attaches `/dev/nbd0..3`, sets up RAM overlays (VINTF/QSEE masking, `RT_TABLE_LOCAL` route pinning, PureSoft KeyMint RAM patch), and waits for `/dev/.kexec_go` (solid green LED).
+6. **Start Android `init`:**
+   ```sh
+   # Connect via telnet 192.168.7.2:2323 (or USB serial) and run:
+   touch /dev/.kexec_go
+   ```
+   After `switch_root`, a root shell inside the Android root namespace stays available on `telnet 192.168.7.2:2324` and USB serial.
+
+> **Storage note:** Stock `/data` (`/dev/block/dm-41` over `sda84`) uses hardware `dm-default-key` (`wrappedkey_v0`) encryption, so the guest kernel cannot mount raw `sda84` extents without QSEE. Untethered (no-PC) boot will require a MicroSD (`mmcblk0`) loader.
 
 ---
 
-## 📁 Repository Directory Structure
+## 4. Android 13 (LineageOS 20.0) Status Checklist
+
+Status legend: **Yes** = verified working, **No** = not working / masked in current build, **?** = not tested yet.
+
+| Feature | Status | Notes |
+| :--- | :---: | :--- |
+| Display (1080×2520, 120 Hz OLED) | **Yes** | `modeId=2` (120 Hz) works and persists in `userdata.img` |
+| Touchscreen (`sec_ts`) | **Yes** | Instant ~98 ms wake with `gpi.c` teardown patch |
+| Wi-Fi | **Yes** | `wlan0` connects normally |
+| Vibration / Haptics | **Yes** | Works |
+| Notification LED | **Yes** | Works |
+| Camera | **No** | Camera HAL & CDSP masked in current baseline |
+| Modem / SIM / Cellular | **No** | Masked; `smp2p` warm-kexec `stop_ack` + EFS WIP |
+| Audio (Speaker / Mic / 3.5 mm) | **?** | Not tested (depends on ADSP) |
+| Battery Gauge / Charging | **?** | ADSP `pmic_glink` intermittent due to warm-kexec SMP2P `err_ready` race |
+| Bluetooth | **?** | Not tested |
+| Fingerprint | **?** | Not tested |
+| NFC | **?** | Not tested |
+| GPS / GNSS | **?** | Not tested |
+| Sensors (Accel / Gyro / Prox / Light) | **?** | Not tested |
+| MicroSD Card | **?** | Not tested |
+| Hardware Keystore / Widevine DRM | **No** | QSEE masked; PureSoft KeyMint RAM patch used for OS boot |
+
+---
+
+## 5. Key Directories
 
 ```text
-ghostlock_5.4_xperia-main/
-├── .github/workflows/
-│   ├── build-apk.yml       # Automated CI workflow building the one-click APK
-│   ├── build-ksu.yml       # Automated CI workflow compiling KernelSU LKM
-│   └── build.yml           # Automated CI workflow compiling exploit binary
-├── apk/                    # Standalone One-Click Android Application
-│   ├── app/                # Application module (MainActivity, RootService, AIDL)
-│   ├── build.gradle.kts    # AGP 8.7 build configuration
-│   └── settings.gradle.kts # Gradle repository configuration
-├── exploit/                # GhostLock kernel exploit C source & headers
-│   ├── src/                # Core exploit stages, KASLR leaks & su daemon
-│   └── Makefile            # NDK build targets
-├── out/                    # Ready-to-use binaries
-│   ├── app-arm64-v8a-release.apk # Pre-built installable One-Click Root APK
-│   └── kernelsu.ko         # Latest patched KernelSU-Next LKM module
-├── scripts/                # PC automation & kernel build helper scripts
-│   ├── deploy_sog05.sh     # USB ADB exploit runner
-│   ├── extract_symvers.py  # Module.symvers symbol version generator
-│   ├── load_ksu.sh         # PC ADB dynamic KernelSU loader
-│   ├── patch_ksu.py        # Automated patcher for KernelSU-Next in CI
-│   ├── post_exploit.sh     # Post-exploit device setup hook
-│   └── resolve_symbols.py  # Python ELF symbol rebase tool for PC
-├── sog05-5.4.210/          # Pre-built target payload binaries
-│   └── bin/exploit_static  # Compiled ARM64 static exploit binary
-├── tools/kspatch/          # On-Device ELF symbol patcher
-│   └── kspatch.c           # Lightweight C tool rebasing unexported symbols
-├── kallsyms.gz             # Reference kernel symbols for SOG05
-├── kernel_config           # Device stock kernel configuration
-├── kheaders.tar.xz         # Live device kernel headers (fixes cred offset alignment)
-└── Module.symvers          # Validated symbol version database for SM8350 5.4.210
+xper5/
+├── exploit/                 # Temporary root exploit source
+├── out/                     # One-click root APK & KernelSU LKM
+├── scripts/                 # PC ADB root loader & symbol resolver
+├── dts/live_pdx214.dtb      # Live stock device tree blob
+├── tools/
+│   ├── j4nn-kexec-mod/      # ARM64 kexec kernel module & kexec-tools patches
+│   ├── kexec-launcher/      # boot_kexec.sh, kexec_dtb_patch.c, init_android.sh, nbd_client.c
+│   └── kspatch/             # On-device ELF symbol rebaser
+├── kallsyms.gz              # Reference stock kernel symbols
+├── kernel_config            # Stock kernel config
+├── kheaders.tar.xz          # Live device kernel headers
+└── Module.symvers           # Stock symbol versions
 ```
 
----
+## Credits & License
 
-## 🔬 Technical Deep-Dive
-
-### 1. Structure Alignment & `kheaders.tar.xz` Overlay
-Upstream Qualcomm SM8350 kernel trees introduce subtle discrepancies in `struct task_struct` member offsets due to configuration variants. Without matching headers, `current_uid()` reads offset `0x810` instead of `0x808`, resulting in immediate kernel panic upon syscall interception. By overlaying the device's live `/sys/kernel/kheaders.tar.xz` during compilation in CI, structure alignment matches the live kernel with 100% binary fidelity.
-
-### 2. Live KASLR Slide & Symbol Resolution
-Stock Android kernels strip unexported symbols from the global symbol export table (`EXPORT_SYMBOL`). KernelSU relies on 34 internal functions (such as `task_work_add`, `ksys_umount`, and `selinux_state`).
-`kspatch` solves this entirely on-device by computing:
-$$\text{live\_address} = \text{ref\_address} + (\text{live\_text\_base} - \text{ref\_text\_base})$$
-and updating the relocation section in the `.ko` ELF header from `SHN_UNDEF` (0) to `SHN_ABS` (`0xfff1`).
-
-### 3. ReSukiSU App Profile Version 2 Migration
-Modern ReSukiSU managers submit version 2 profile configuration payloads when users toggle app Superuser permissions. KernelSU-Next expects version 4. In [scripts/patch_ksu.py](scripts/patch_ksu.py), we hooked `ksu_set_app_profile()` to automatically invoke `migrate_profile()`, ensuring seamless allowlist updates.
-
----
-
-## ⚠️ Safety & Responsible Usage
-
-- **Temporary Root**: Because this solution relies on a Loadable Kernel Module (LKM), root is non-destructive. If you ever reboot your device, the system returns to its original stock state.
-- **Safety Boundary**: This project is intended for research, device ownership, and software longevity on end-of-life hardware. Keep partition dumps (such as TA partition DRM keys) backed up safely.
-
----
-
-## 📜 License & Acknowledgments
-
-- **GhostLock**: Kernel privilege escalation based on CVE-2026-43499.
-- **KernelSU-Next**: GPL v2 licensed kernel root subsystem by the KernelSU-Next community.
-- **ReSukiSU / BakaSU**: Modern superuser management interface.
-- **Shizuku**: Privileged API framework by Rikka.
+- Original `xper5` root & KernelSU-Next LKM pipeline: [Afaqraza12/xper5](https://github.com/Afaqraza12/xper5)
+- `kexec_mod` base: `j4nn/kexec-mod` & Fabian Mastenbroek ARM64 port
+- License: GPL v2 (see [LICENSE](LICENSE))
