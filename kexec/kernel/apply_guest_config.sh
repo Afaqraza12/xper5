@@ -1,13 +1,31 @@
-#!/bin/bash
-# Apply required Kconfig options on top of sagami/lahaina 5.4 guest kernel .config
-# Usage: ./apply_guest_config.sh <kernel_source_dir> <out_dir>
-set -e
+#!/usr/bin/env bash
+# Apply required Kconfig options on top of sagami_defconfig for 5.4 warm-kexec guest kernel
+# Usage: bash kexec/kernel/apply_guest_config.sh <kernel_source_dir> <out_dir>
+set -euo pipefail
 KSRC="${1:?Usage: $0 <kernel_source_dir> <out_dir>}"
 KOUT="${2:?Usage: $0 <kernel_source_dir> <out_dir>}"
 
 "$KSRC/scripts/config" --file "$KOUT/.config" \
-  --enable DEV_TMPFS \
+  --set-str LOCALVERSION "-xperia-kexec" \
+  --set-val PANIC_TIMEOUT 0 \
+  --enable LTO_NONE \
+  --disable LTO \
+  --disable THINLTO \
+  --disable LTO_CLANG \
+  --disable CFI_CLANG \
+  --disable CFI_CLANG_SHADOW \
+  --enable SECTION_MISMATCH_WARN_ONLY \
+  --enable USER_NS \
+  --enable PID_NS \
   --enable DEVTMPFS \
+  --enable DEVTMPFS_MOUNT \
+  --enable TMPFS_XATTR \
+  --enable TMPFS_POSIX_ACL \
+  --enable SQUASHFS \
+  --enable VT \
+  --enable VT_CONSOLE \
+  --enable FB \
+  --enable FRAMEBUFFER_CONSOLE \
   --enable BLK_DEV_NBD \
   --enable DM_SNAPSHOT \
   --enable DM_DEFAULT_KEY \
@@ -23,6 +41,8 @@ KOUT="${2:?Usage: $0 <kernel_source_dir> <out_dir>}"
   --enable USB_CONFIGFS_NCM \
   --enable USB_CONFIGFS_F_FS \
   --enable USB_CONFIGFS_MASS_STORAGE \
+  --disable UAPI_HEADER_TEST \
+  --disable HEADERS_INSTALL \
   --disable KEXEC \
   --disable KEXEC_CORE
 

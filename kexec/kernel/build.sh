@@ -7,7 +7,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
-DEVICE="$REPO/device/sog05-5.4.210"
 PREBUILT="$REPO/prebuilt/kexec"
 
 if [ -n "${BUILD_ROOT:-}" ]; then
@@ -54,9 +53,8 @@ fi
 
 mkdir -p "$GUEST_OUT"
 if [ ! -f "$GUEST_OUT/.config" ]; then
-    cp "$DEVICE/kernel_config" "$GUEST_OUT/.config"
+    make -C "$GUEST_SRC" O="$GUEST_OUT" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang LLVM=1 LLVM_IAS=1 sagami_defconfig
     bash "$SCRIPT_DIR/apply_guest_config.sh" "$GUEST_SRC" "$GUEST_OUT"
-    sed -i 's/CONFIG_UAPI_HEADER_TEST=y/# CONFIG_UAPI_HEADER_TEST is not set/' "$GUEST_OUT/.config"
     make -C "$GUEST_SRC" O="$GUEST_OUT" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC=clang LLVM=1 LLVM_IAS=1 olddefconfig
 fi
 

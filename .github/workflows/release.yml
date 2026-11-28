@@ -94,7 +94,7 @@ jobs:
             fi
 
             # guest-kernel: trigger on kernel patch/config change OR missing Image.xperia
-            if match '^(kexec/kernel/|device/sog05-5\.4\.210/kernel_config$)' \
+            if match '^kexec/kernel/' \
                || ! has_asset Image.xperia; then
               GK=true
             fi
