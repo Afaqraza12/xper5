@@ -63,7 +63,12 @@ log "IRON RULE: All /dev/sd* UFS devices locked READ-ONLY (BLKROSET)"
 $BB mkdir -p /mnt_fw /lib
 if [ -b /dev/sda57 ] && $BB mount -t vfat -o ro,shortname=lower /dev/sda57 /mnt_fw 2>/dev/kmsg; then
     $BB ln -sfn /mnt_fw/image /lib/firmware
-    $BB echo related > /sys/bus/msm_subsys/devices/subsys6/restart_level 2>/dev/null || true
+    for s in /sys/bus/msm_subsys/devices/subsys*; do
+        if [ "$($BB cat "$s/name" 2>/dev/null)" = "adsp" ]; then
+            $BB echo related > "$s/restart_level" 2>/dev/null || true
+            log "Set $s (adsp) restart_level=$($BB cat "$s/restart_level" 2>/dev/null)"
+        fi
+    done
     log "Early ADSP warm-kexec boot starting..."
     $BB echo 1 > /sys/kernel/boot_adsp/boot 2>/dev/kmsg || true
     w=0
@@ -159,6 +164,13 @@ DHCPEOF
     $BB touch /dev/.kexec_udhcpd.leases
     "$KBB" udhcpd -f /dev/.kexec_udhcpd.conf >/dev/kmsg 2>&1 &
     log "USB_IF=$USB_IF configured at 192.168.7.2/24 (table 255 pinned) + udhcpd offering 192.168.7.1"
+    # Live /dev/kmsg stream to PC kmsg_receiver:10810 (from t=0.000s, survives switch_root)
+    (
+        while true; do
+            "$KBB" cat /dev/kmsg 2>/dev/null | "$KBB" nc 192.168.7.1 10810 2>/dev/null || true
+            "$KBB" sleep 1
+        done
+    ) &
 else
     log "ERROR: No usb0/ncm0 interface appeared!"
 fi
