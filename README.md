@@ -1,8 +1,8 @@
 # xper5 — Volatile Root & In-Memory `kexec` for Sony Xperia 5 III (`SOG05` / `pdx214`)
 
-Temporary **KernelSU-Next** LKM root and **in-memory `kexec` handover** (`kexec_mod`) for bootloader-locked Sony Xperia 5 III (`SM8350` / Android 13 stock kernel `5.4.210-qgki`).
+Temporary **KernelSU-Next** LKM root and a general-purpose **in-memory `kexec` boot platform** (`kexec_mod` + `boot_kexec.sh`) for bootloader-locked Sony Xperia 5 III (`SM8350` / Android 13 stock kernel `5.4.210-qgki`).
 
-Everything runs in RAM. Physical UFS partitions are never modified; holding **Power + Vol Up** (~10 s) always cold-reboots back to Stock Android.
+The goal is to make it possible to boot **different kernels and operating systems** (custom or mainline Linux kernels, minimal BusyBox shells, Linux distros, or Android GSIs such as LineageOS 20.0) directly from RAM or isolated pinned images on internal storage. Stock partitions are never modified; holding **Power + Vol Up** (~10 s) always cold-reboots back to Stock Android.
 
 ## Target
 
