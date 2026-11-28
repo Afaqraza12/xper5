@@ -130,10 +130,10 @@ Status legend: **Yes** = verified working, **No** = not working / masked in curr
 | Notification LED | **Yes** | Works |
 | Camera | **No** | Camera HAL & CDSP masked in current baseline |
 | Modem / SIM / Cellular | **No** | Masked; `smp2p` warm-kexec `stop_ack` + EFS WIP |
-| Audio (Speaker / Mic / 3.5 mm) | **?** | Not tested (depends on ADSP) |
-| Battery Gauge / Charging | **?** | ADSP `pmic_glink` intermittent due to warm-kexec SMP2P `err_ready` race |
+| Audio / Sound (Speaker / Mic / 3.5 mm) | **No** | Not working (depends on ADSP pass-#1 SMP2P fix) |
+| Battery Readings / Gauge | **No** | Not working (ADSP `pmic_glink` SMP2P `0x1bb` race WIP) |
+| Fingerprint Scanner | **No** | Not working (depends on QSEE / TEE HAL) |
 | Bluetooth | **?** | Not tested |
-| Fingerprint | **?** | Not tested |
 | NFC | **?** | Not tested |
 | GPS / GNSS | **?** | Not tested |
 | Sensors (Accel / Gyro / Prox / Light) | **?** | Not tested |
