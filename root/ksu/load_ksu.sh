@@ -2,19 +2,26 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORKSPACE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORKSPACE_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+DEVICE_DIR="${WORKSPACE_DIR}/device/sog05-5.4.210"
 
 echo "=== Loading KernelSU LKM for Sony Xperia 5 III (SOG05) ==="
 
-if [ ! -f "${WORKSPACE_DIR}/kernelsu.ko" ]; then
-    echo "[-] Error: kernelsu.ko not found in workspace!"
-    exit 1
+KSU_KO="${WORKSPACE_DIR}/prebuilt/root/kernelsu.ko"
+if [ ! -f "$KSU_KO" ]; then
+    SLUG="${GITHUB_REPO:-$(git -C "$WORKSPACE_DIR" remote get-url origin 2>/dev/null | sed -E 's#.*github\.com[:/]([^/]+/[^/.]+)(\.git)?$#\1#' || echo Ultra119/xper5)}"
+    echo "[*] Downloading kernelsu.ko from ${SLUG} (${RELEASE_TAG:-latest} release)..."
+    mkdir -p "$(dirname "$KSU_KO")"
+    curl -fL --retry 3 -o "$KSU_KO" "https://github.com/${SLUG}/releases/download/${RELEASE_TAG:-latest}/kernelsu.ko" || {
+        echo "[-] Error: $KSU_KO not found locally and release download failed!"
+        exit 1
+    }
 fi
 
 echo "[*] Checking temporary root status..."
 if ! adb shell "/data/local/tmp/su -c id" 2>/dev/null | grep -q "uid=0"; then
     echo "[-] Temporary root is not active! Running deploy_sog05.sh first..."
-    bash "${SCRIPT_DIR}/deploy_sog05.sh"
+    bash "${WORKSPACE_DIR}/root/exploit/deploy_sog05.sh"
 fi
 
 echo "[*] Leaking current boot KASLR text base via hardware perf counter..."
@@ -23,14 +30,17 @@ LIVE_TEXT_BASE=$(echo "$LEAK_OUTPUT" | grep -o 'text_base=[0-9a-fA-F]*' | cut -d
 
 if [ -n "$LIVE_TEXT_BASE" ]; then
     echo "[+] Live kernel text_base detected: 0x${LIVE_TEXT_BASE}"
-    KALLSYMS_PATH="${WORKSPACE_DIR}/kallsyms.txt"
-    if [ ! -f "$KALLSYMS_PATH" ] && [ -f "${WORKSPACE_DIR}/kallsyms.gz" ]; then
-        KALLSYMS_PATH="${WORKSPACE_DIR}/kallsyms.gz"
+    KALLSYMS_PATH="${DEVICE_DIR}/kallsyms.txt"
+    if [ ! -f "$KALLSYMS_PATH" ] && [ -f "${DEVICE_DIR}/kallsyms.gz" ]; then
+        KALLSYMS_PATH="${DEVICE_DIR}/kallsyms.gz"
     fi
-    if ! python3 "${WORKSPACE_DIR}/scripts/resolve_symbols.py" \
-        "${WORKSPACE_DIR}/kernelsu.ko" \
+    WORK_KSU="$(mktemp /tmp/kernelsu.XXXXXX.ko)"
+    trap 'rm -f "$WORK_KSU"' EXIT
+    cp "$KSU_KO" "$WORK_KSU"
+    if ! python3 "${SCRIPT_DIR}/resolve_symbols.py" \
+        "$WORK_KSU" \
         "$KALLSYMS_PATH" \
-        "${WORKSPACE_DIR}/Module.symvers" \
+        "${DEVICE_DIR}/Module.symvers" \
         "0x${LIVE_TEXT_BASE}"; then
         echo "[-] Error: Failed to resolve kernel symbols! Aborting to avoid kernel crash."
         exit 1
@@ -41,7 +51,7 @@ else
 fi
 
 echo "[*] Transferring dynamically adapted kernelsu.ko to /data/local/tmp/..."
-adb push "${WORKSPACE_DIR}/kernelsu.ko" /data/local/tmp/kernelsu.ko
+adb push "$WORK_KSU" /data/local/tmp/kernelsu.ko
 
 echo "[*] Cleaning up legacy Magisk artifacts from device..."
 adb shell "/data/local/tmp/su -c 'rm -rf /data/local/tmp/magisk* /data/adb/magisk'" 2>/dev/null || true

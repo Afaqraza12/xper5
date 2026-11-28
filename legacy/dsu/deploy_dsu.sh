@@ -5,7 +5,7 @@
 # ==============================================================================
 set -e
 
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 STAGING_DIR="$DIR/dsu_staging"
 SYSTEM_IMG="$STAGING_DIR/system.img"
 REMOTE_TMP="/data/local/tmp/system.raw.img"

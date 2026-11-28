@@ -1,6 +1,6 @@
 # kspatch
 
-On-device replacement for `scripts/resolve_symbols.py`.
+On-device replacement for `root/ksu/resolve_symbols.py`.
 
 The one-click pipeline previously needed a PC only for one step: rebasing the 34
 unexported kernel symbols in `kernelsu.ko` onto the live KASLR slide.

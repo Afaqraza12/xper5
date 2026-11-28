@@ -1,7 +1,20 @@
-# ---- build outputs ----
-exploit/build/
+# ---- build outputs & downloaded release binaries ----
+prebuilt/
 build/
-scripts/bin/
+mod_out/
+out/
+root/exploit/build/
+root/exploit/bin/
+root/apk/.gradle/
+root/apk/build/
+root/apk/app/build/
+root/apk/app/src/main/jniLibs/
+root/apk/app/src/main/assets/
+kexec/launcher/src/dm_linear
+kexec/launcher/src/dm_setup
+kexec/launcher/src/f2fs_pin_check
+kexec/launcher/src/kexec_dtb_patch
+kexec/launcher/src/nbd_client
 dumps_*/
 backups/
 xperia_dump/
@@ -13,10 +26,12 @@ kernel_config.gz
 .idea/
 *.swp
 *.o
+*.orig
+__pycache__/
+ksud
 dsu_staging/
 *.zip
 android13_lineage20/
 android17_lineage24/
-out/
 logs/
 5.4-custom-kernel/
