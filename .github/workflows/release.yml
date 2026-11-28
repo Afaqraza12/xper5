@@ -227,7 +227,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-            make bc bison flex libssl-dev libelf-dev xz-utils curl python3 device-tree-compiler
+            make bc bison flex libssl-dev libelf-dev xz-utils curl python3 cpio device-tree-compiler
 
       - name: Cache Android Clang 11 (r383902b1)
         id: clang-cache

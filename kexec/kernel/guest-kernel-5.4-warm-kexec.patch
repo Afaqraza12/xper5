@@ -311,7 +311,7 @@ index fcefe83a1..ebf3c8af2 120000
 @@ -1 +1 @@
 -../../../../../kernel/msm-5.4/drivers/pinctrl/core.h
 \ No newline at end of file
-+/root/kexec-build/guest_kernel/drivers/pinctrl/core.h
++../../../drivers/pinctrl/core.h
 \ No newline at end of file
 diff --git a/techpack/audio/soc/pinctrl-utils.h b/techpack/audio/soc/pinctrl-utils.h
 index 6135de470..2761d8367 120000
@@ -320,5 +320,5 @@ index 6135de470..2761d8367 120000
 @@ -1 +1 @@
 -../../../../../kernel/msm-5.4/drivers/pinctrl/pinctrl-utils.h
 \ No newline at end of file
-+/root/kexec-build/guest_kernel/drivers/pinctrl/pinctrl-utils.h
++../../../drivers/pinctrl/pinctrl-utils.h
 \ No newline at end of file
