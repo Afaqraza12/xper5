@@ -21,6 +21,9 @@ DIAG_MODE=0
 DISABLE_QMP=0
 FORCE_BAT=0
 ANDROID_MODE=0
+UFS_MODE=0
+UFS_HOLD=0
+GSI_DIR="/data/kexec_gsi"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -28,13 +31,16 @@ while [ $# -gt 0 ]; do
         --stage-only)  DO_BOOT=0 ;;
         --diag)        DIAG_MODE=1 ;;
         --android)     ANDROID_MODE=1; INITRD="$KDIR/initrd_android.img" ;;
+        --ufs)         UFS_MODE=1; ANDROID_MODE=1; INITRD="$KDIR/initrd_android.img" ;;
+        --hold)        UFS_HOLD=1 ;;
+        --gsi-dir)     GSI_DIR="$2"; shift ;;
         --disable-qmp) DISABLE_QMP=1 ;;
         --force-bat)   FORCE_BAT=1 ;;
         --kernel)      KERNEL="$2"; shift ;;
         --initrd)      INITRD="$2"; shift ;;
         --extra-cmd)   EXTRA_CMD="$2"; shift ;;
         -h|--help)
-            echo "Usage: $0 [--stage-only|--boot] [--diag] [--android] [--disable-qmp] [--kernel PATH] [--initrd PATH]"
+            echo "Usage: $0 [--stage-only|--boot] [--diag] [--android] [--ufs [--hold] [--gsi-dir DIR]] [--disable-qmp] [--force-bat]"
             exit 0 ;;
         *)
             echo "[-] Unknown arg: $1" >&2; exit 1 ;;
@@ -100,6 +106,55 @@ DTB_FLAGS=""
 
 "$KDIR/kexec_dtb_patch" "$STOCK_DTB" "$SEC_SNAP" "$PATCHED_DTB" $DTB_FLAGS
 
+# 4b. Internal-UFS mode (--ufs): verify pinned FIEMAP extents & stage ephemeral HWKM key in RAM tmpfs only
+STAGE_INITRD="$INITRD"
+UFS_TMP="/dev/.kexec_ufs_stage"
+rm -rf "$UFS_TMP"
+if [ "$UFS_MODE" -eq 1 ]; then
+    echo "[*] Internal-UFS mode: verifying pinned images in $GSI_DIR and staging RAM-only overlay..."
+    for req in "$KDIR/f2fs_pin_check" "$KDIR/busybox" /proc/kexec_dm_key; do
+        if [ ! -e "$req" ]; then
+            echo "[-] Missing required internal-UFS prerequisite: $req" >&2
+            exit 1
+        fi
+    done
+    mkdir -p "$UFS_TMP/etc/kexec_ufs"
+    chmod 700 "$UFS_TMP"
+    grep '^dm-' /proc/kexec_dm_key | head -n 1 > "$UFS_TMP/etc/kexec_ufs/dm_key.txt"
+    if [ ! -s "$UFS_TMP/etc/kexec_ufs/dm_key.txt" ]; then
+        echo "[-] ABORT: /proc/kexec_dm_key returned no valid default-key target!" >&2
+        rm -rf "$UFS_TMP"
+        exit 1
+    fi
+    DM_MAX_SEC=$(awk '{print $2}' "$UFS_TMP/etc/kexec_ufs/dm_key.txt")
+    DM_HW_WRAP=$(awk '{print $7}' "$UFS_TMP/etc/kexec_ufs/dm_key.txt")
+    DM_KEY_SZ=$(awk '{print $8}' "$UFS_TMP/etc/kexec_ufs/dm_key.txt")
+    if [ "$DM_HW_WRAP" != "1" ] || [ "$DM_KEY_SZ" != "68" ]; then
+        echo "[-] ABORT: unexpected dm-default-key format (hw=$DM_HW_WRAP size=$DM_KEY_SZ)!" >&2
+        rm -rf "$UFS_TMP"
+        exit 1
+    fi
+    sync
+    for img in system userdata metadata persist; do
+        IMG_PATH="$GSI_DIR/${img}.img"
+        if [ ! -f "$IMG_PATH" ]; then
+            echo "[-] ABORT: missing $IMG_PATH" >&2
+            rm -rf "$UFS_TMP"
+            exit 1
+        fi
+        if ! "$KDIR/f2fs_pin_check" verify "$IMG_PATH" "$DM_MAX_SEC" > "$UFS_TMP/etc/kexec_ufs/${img}.ext"; then
+            echo "[-] ABORT: FIEMAP/pin verification failed on $IMG_PATH!" >&2
+            rm -rf "$UFS_TMP"
+            exit 1
+        fi
+    done
+    [ "$UFS_HOLD" -eq 1 ] && touch "$UFS_TMP/etc/kexec_ufs/hold"
+    (cd "$UFS_TMP" && "$KDIR/busybox" find etc | "$KDIR/busybox" cpio -o -H newc 2>/dev/null | "$KDIR/busybox" gzip -9 > "$UFS_TMP/overlay.cpio.gz")
+    cat "$INITRD" "$UFS_TMP/overlay.cpio.gz" > "$UFS_TMP/initrd_combined.img"
+    STAGE_INITRD="$UFS_TMP/initrd_combined.img"
+    echo "[+] Internal-UFS RAM overlay built ($(wc -c < "$UFS_TMP/overlay.cpio.gz") bytes, zero key bytes on disk)"
+fi
+
 # 5. Stage kernel + DTB + initrd in RAM (keep full stock cmdline; COMMAND_LINE_SIZE=4096)
 BASE_CMD=$(cat /proc/cmdline | sed -E 's/ramoops\.[^ ]+//g')
 if [ "$ANDROID_MODE" -eq 1 ]; then
@@ -114,8 +169,9 @@ FULL_CMD="$BASE_CMD $EXTRA_CMD"
 echo "[*] Cmdline length: $(echo -n "$FULL_CMD" | wc -c) bytes"
 LD_PRELOAD="$KDIR/redir.so" "$KDIR/kexec" -l "$KERNEL" \
     --dtb="$PATCHED_DTB" \
-    --initrd="$INITRD" \
+    --initrd="$STAGE_INITRD" \
     --command-line="$FULL_CMD"
+rm -rf "$UFS_TMP"
 
 LOADED=$(cat /sys/kernel/kexec_loaded 2>/dev/null || echo 0)
 MD5_AFTER=$(cat /proc/kexec_secure_pages | md5sum | awk '{print $1}')

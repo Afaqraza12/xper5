@@ -45,20 +45,41 @@ log "UDC_LS: $($BB ls -la /sys/class/udc 2>&1 | $BB tr '\n' ' ')"
 log "SSUSB:  $($BB ls /sys/devices/platform/soc/a600000.ssusb/mode 2>&1)"
 log "========================================================"
 
-# 0.5. IRON RULE HARDWARE LOCK + Early ADSP warm-kexec bring-up BEFORE USB gadget / NBD!
-# Wait briefly for UFS LUNs, lock ALL physical /dev/sd* strictly READ-ONLY (BLKROSET),
-# then boot ADSP from /dev/sda57 (RO) via /lib/firmware BEFORE a600000.dwc3 binds usb0.
-# This brings up pmic_glink (battery/usb/wireless), UCSI, and Q6 audio BEFORE NBD connects
-# (zero usb0 bounce during NBD) and BEFORE Android health@2.1-service probes power_supply!
+# Detect Internal-UFS mode (/etc/kexec_ufs/ injected in RAM-only CPIO overlay by boot_kexec.sh --ufs)
+UFS_MODE=0
+if [ -f /etc/kexec_ufs/dm_key.txt ] && [ -f /etc/kexec_ufs/system.ext ] && \
+   [ -f /etc/kexec_ufs/userdata.ext ] && [ -f /etc/kexec_ufs/metadata.ext ] && \
+   [ -f /etc/kexec_ufs/persist.ext ]; then
+    UFS_MODE=1
+fi
+
+# 0.5. SAFETY HARDWARE LOCK + Early ADSP warm-kexec bring-up BEFORE USB gadget / NBD!
+# Lock ALL physical /dev/sd* strictly READ-ONLY (BLKROSET=1), except in UFS_MODE where
+# /dev/sda (whole-disk) and /dev/sda84 stay writable ONLY for pinned dm-linear extents inside
+# /data/kexec_gsi/ (every other sda1..83, sda85.., sdb*..sdf* remains kernel-locked READ-ONLY!).
 w=0
 while [ "$w" -lt 30 ] && [ ! -b /dev/sda57 ]; do
     w=$((w + 1))
     $BB usleep 100000 2>/dev/null || $BB sleep 1
 done
-for d in /dev/sd*; do
-    [ -b "$d" ] && $BB blockdev --setro "$d" 2>/dev/null || true
-done
-log "IRON RULE: All /dev/sd* UFS devices locked READ-ONLY (BLKROSET)"
+lock_ufs_ro() {
+    if [ "$UFS_MODE" -eq 1 ]; then
+        for d in /dev/sd*; do
+            [ -b "$d" ] || continue
+            case "$d" in
+                /dev/sda|/dev/sda84) continue ;;
+            esac
+            $BB blockdev --setro "$d" 2>/dev/null || true
+        done
+        log "SAFETY LOCK (UFS_MODE=1): All /dev/sd* EXCEPT /dev/sda84 locked READ-ONLY (BLKROSET)"
+    else
+        for d in /dev/sd*; do
+            [ -b "$d" ] && $BB blockdev --setro "$d" 2>/dev/null || true
+        done
+        log "IRON RULE: All /dev/sd* UFS devices locked READ-ONLY (BLKROSET)"
+    fi
+}
+lock_ufs_ro
 
 $BB mkdir -p /mnt_fw /lib
 if [ -b /dev/sda57 ] && $BB mount -t vfat -o ro,shortname=lower /dev/sda57 /mnt_fw 2>/dev/kmsg; then
@@ -193,40 +214,82 @@ fi
     fi
 ) &
 
-# 2. IRON RULE HARDWARE LOCK: Mark ALL physical UFS disks & partitions strictly READ-ONLY in kernel!
-for d in /dev/sd*; do
-    [ -b "$d" ] && $BB blockdev --setro "$d" 2>/dev/null || true
-done
-log "IRON RULE: All /dev/sd* UFS devices locked READ-ONLY (BLKROSET)"
+# 2. Re-apply hardware RO lock on physical UFS partitions
+lock_ufs_ro
 
-# 3. Wait for PC NBD server at 192.168.7.1:10809 (up to 90s; blink BLUE<->GREEN while waiting)
-NBD_HOST="192.168.7.1"
-NBD_PORT="10809"
-NBD_OK=0
-i=0
-while [ "$i" -lt 90 ]; do
-    i=$((i + 1))
-    if [ $((i % 2)) -eq 0 ]; then led 0 255 0; else led 0 0 255; fi
-    if [ -n "$USB_IF" ] && ! $BB ip -4 addr show dev "$USB_IF" 2>/dev/null | $BB grep -q 192.168.7.2; then
-        $BB ifconfig "$USB_IF" 192.168.7.2 netmask 255.255.255.0 up 2>/dev/null || true
+# 3. Attach GSI rootfs/userdata/metadata/persist via Internal-UFS (dm-default-key + pinned dm-linear)
+#    OR fallback to PC USB-NBD (192.168.7.1:10809)
+HOLD_UFS=0
+if [ "$UFS_MODE" -eq 1 ]; then
+    log "INTERNAL-UFS MODE: Unlocking pinned /data/kexec_gsi/ extents via HWKM dm-default-key (zero PC/USB)..."
+    [ -f /etc/kexec_ufs/hold ] && HOLD_UFS=1
+    read -r DM_NAME DM_LEN DM_CIPHER DM_IVOFF DM_START DM_SS DM_HW DM_KSIZE DM_HEXKEY < /etc/kexec_ufs/dm_key.txt
+    M_UDATA=$(/bin/dm_setup default-key rw udata_dm "$DM_LEN" "$DM_CIPHER" "$DM_HEXKEY" /dev/sda84 "$DM_START" 2>/dev/kmsg)
+    if [ -z "$M_UDATA" ]; then
+        led 255 0 0
+        log "ERROR: dm_setup default-key failed! Staying in debug shell."
+        $BB rm -rf /etc/kexec_ufs
+        while true; do $BB sleep 60; done
     fi
-    if /dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" system /dev/nbd0 >/dev/kmsg 2>&1; then
-        NBD_OK=1
-        break
-    fi
-    $BB sleep 1
-done
+    $BB mknod -m 600 /dev/block/kexec_udata_dm b "${M_UDATA%:*}" "${M_UDATA#*:}" 2>/dev/null || true
 
-if [ "$NBD_OK" -ne 1 ]; then
-    led 255 0 0
-    log "ERROR: Could not connect to PC NBD server $NBD_HOST:$NBD_PORT after 90s! Staying in debug shell."
-    while true; do $BB sleep 60; done
+    M_SYS=$(/bin/dm_setup linear ro gsi_system   /dev/block/kexec_udata_dm /etc/kexec_ufs/system.ext   2>/dev/kmsg)
+    M_USR=$(/bin/dm_setup linear rw gsi_userdata /dev/block/kexec_udata_dm /etc/kexec_ufs/userdata.ext 2>/dev/kmsg)
+    M_MET=$(/bin/dm_setup linear rw gsi_metadata /dev/block/kexec_udata_dm /etc/kexec_ufs/metadata.ext 2>/dev/kmsg)
+    M_PER=$(/bin/dm_setup linear rw gsi_persist  /dev/block/kexec_udata_dm /etc/kexec_ufs/persist.ext  2>/dev/kmsg)
+
+    # Immediately wipe ephemeral HWKM key from initramfs RAM
+    $BB rm -rf /etc/kexec_ufs
+
+    if [ -z "$M_SYS" ] || [ -z "$M_USR" ] || [ -z "$M_MET" ] || [ -z "$M_PER" ]; then
+        led 255 0 0
+        log "ERROR: dm_setup linear failed (sys=$M_SYS usr=$M_USR met=$M_MET per=$M_PER)! Staying in debug shell."
+        while true; do $BB sleep 60; done
+    fi
+    $BB mknod -m 600 /dev/block/kexec_system   b "${M_SYS%:*}" "${M_SYS#*:}" 2>/dev/null || true
+    $BB mknod -m 600 /dev/block/kexec_userdata b "${M_USR%:*}" "${M_USR#*:}" 2>/dev/null || true
+    $BB mknod -m 600 /dev/block/kexec_metadata b "${M_MET%:*}" "${M_MET#*:}" 2>/dev/null || true
+    $BB mknod -m 600 /dev/block/kexec_persist  b "${M_PER%:*}" "${M_PER#*:}" 2>/dev/null || true
+    $BB blockdev --setro /dev/block/kexec_system 2>/dev/null || true
+
+    $BB cp /etc/fstab.ufs /dev/.kexec_ovl/fstab.default
+    SYS_DEV=/dev/block/kexec_system
+    META_DEV=/dev/block/kexec_metadata
+    PERS_DEV=/dev/block/kexec_persist
+    log "INTERNAL-UFS READY! dm-default-key=$M_UDATA sys=$M_SYS(RO) usr=$M_USR met=$M_MET per=$M_PER"
+else
+    # Wait for PC NBD server at 192.168.7.1:10809 (up to 90s; blink BLUE<->GREEN while waiting)
+    NBD_HOST="192.168.7.1"
+    NBD_PORT="10809"
+    NBD_OK=0
+    i=0
+    while [ "$i" -lt 90 ]; do
+        i=$((i + 1))
+        if [ $((i % 2)) -eq 0 ]; then led 0 255 0; else led 0 0 255; fi
+        if [ -n "$USB_IF" ] && ! $BB ip -4 addr show dev "$USB_IF" 2>/dev/null | $BB grep -q 192.168.7.2; then
+            $BB ifconfig "$USB_IF" 192.168.7.2 netmask 255.255.255.0 up 2>/dev/null || true
+        fi
+        if /dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" system /dev/nbd0 >/dev/kmsg 2>&1; then
+            NBD_OK=1
+            break
+        fi
+        $BB sleep 1
+    done
+
+    if [ "$NBD_OK" -ne 1 ]; then
+        led 255 0 0
+        log "ERROR: Could not connect to PC NBD server $NBD_HOST:$NBD_PORT after 90s! Staying in debug shell."
+        while true; do $BB sleep 60; done
+    fi
+
+    log "Connected /dev/nbd0 (system.img)! Attaching userdata, metadata, persist..."
+    /dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" userdata /dev/nbd1 >/dev/kmsg 2>&1 || log "WARN: userdata nbd1 failed"
+    /dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" metadata /dev/nbd2 >/dev/kmsg 2>&1 || log "WARN: metadata nbd2 failed"
+    /dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" persist  /dev/nbd3 >/dev/kmsg 2>&1 || log "WARN: persist nbd3 failed"
+    SYS_DEV=/dev/nbd0
+    META_DEV=/dev/nbd2
+    PERS_DEV=/dev/nbd3
 fi
-
-log "Connected /dev/nbd0 (system.img)! Attaching userdata, metadata, persist..."
-/dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" userdata /dev/nbd1 >/dev/kmsg 2>&1 || log "WARN: userdata nbd1 failed"
-/dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" metadata /dev/nbd2 >/dev/kmsg 2>&1 || log "WARN: metadata nbd2 failed"
-/dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" persist  /dev/nbd3 >/dev/kmsg 2>&1 || log "WARN: persist nbd3 failed"
 
 # 4. Mount strictly READ-ONLY stock vendor_a & odm_a slices from UFS super (/dev/sda83)
 # Using BusyBox losetup -r -o (zero kernel DM ioctl version sensitivity; sda83 already BLKROSET=1!)
@@ -236,18 +299,18 @@ $BB losetup -r -o 5529141248 /dev/loop1 /dev/sda83 >/dev/kmsg 2>&1 || log "ERROR
 $BB blockdev --setro /dev/loop0 2>/dev/null || true
 $BB blockdev --setro /dev/loop1 2>/dev/null || true
 
-# 5. Mount LineageOS 20 system.img (RO) + stock vendor/odm/oem (RO) + isolated NBD metadata/persist
+# 5. Mount LineageOS 20 system.img (RO) + stock vendor/odm/oem (RO) + isolated metadata/persist
 # Plus ALL standard Android 13 first_stage_init tmpfs mounts (/mnt, /apex, /linkerconfig, /debug_ramdisk, /second_stage_resources)
-$BB mount -t ext4 -o ro /dev/nbd0 /newroot || { led 255 0 0; log "ERROR: mount /dev/nbd0 failed"; while true; do $BB sleep 60; done; }
+$BB mount -t ext4 -o ro "$SYS_DEV" /newroot || { led 255 0 0; log "ERROR: mount $SYS_DEV failed"; while true; do $BB sleep 60; done; }
 $BB mount -t ext4 -o ro /dev/loop0 /newroot/vendor || log "ERROR: mount vendor_a failed"
 $BB mount -t ext4 -o ro /dev/loop1 /newroot/odm    || log "ERROR: mount odm_a failed"
 $BB mount -t ext4 -o ro /dev/sda66 /newroot/oem    || log "WARN: mount oem_a failed"
-$BB mount -t ext4 -o rw,noatime,nosuid,nodev /dev/nbd2 /newroot/metadata || log "WARN: mount metadata failed"
+$BB mount -t ext4 -o rw,noatime,nosuid,nodev "$META_DEV" /newroot/metadata || log "WARN: mount metadata failed"
 
 $BB mount -t tmpfs -o noexec,nosuid,nodev,mode=0755,uid=0,gid=1000 tmpfs /newroot/mnt
 $BB mkdir -p /newroot/mnt/vendor /newroot/mnt/vendor/persist /newroot/mnt/product /newroot/mnt/oem
 $BB mount -t ext4 -o ro /dev/sda66 /newroot/mnt/oem 2>/dev/null || true
-$BB mount -t ext4 -o rw,noatime,nosuid,nodev /dev/nbd3 /newroot/mnt/vendor/persist || log "WARN: mount persist failed"
+$BB mount -t ext4 -o rw,noatime,nosuid,nodev "$PERS_DEV" /newroot/mnt/vendor/persist || log "WARN: mount persist failed"
 $BB mount -t tmpfs -o noexec,nosuid,nodev,mode=0755,uid=0,gid=0 tmpfs /newroot/apex
 $BB mount -t tmpfs -o noexec,nosuid,nodev,mode=0755,uid=0,gid=0 tmpfs /newroot/linkerconfig
 $BB mount -t tmpfs -o noexec,nosuid,nodev,mode=0755,uid=0,gid=0 tmpfs /newroot/debug_ramdisk
@@ -383,11 +446,18 @@ for vrc in \
     fi
 done
 
-log "All filesystems & Iron-Rule overlays mounted! Waiting for /dev/.kexec_go (COM4 / telnet 192.168.7.2:2323 LIVE)..."
-led 0 255 0
-while [ ! -f /dev/.kexec_go ]; do
-    $BB usleep 250000 2>/dev/null || $BB sleep 1
-done
+if [ "$UFS_MODE" -eq 1 ] && [ "$HOLD_UFS" -eq 0 ]; then
+    log "All internal-UFS filesystems & overlays mounted! Auto-booting Android in 1s (no PC needed)..."
+    led 0 255 0
+    $BB sleep 1
+    $BB touch /dev/.kexec_go
+else
+    log "All filesystems & Iron-Rule overlays mounted! Waiting for /dev/.kexec_go (COM4 / telnet 192.168.7.2:2323 LIVE)..."
+    led 0 255 0
+    while [ ! -f /dev/.kexec_go ]; do
+        $BB usleep 250000 2>/dev/null || $BB sleep 1
+    done
+fi
 log "Trigger /dev/.kexec_go detected! Switching root -> Android /system/bin/init selinux_setup..."
 
 # Hand off COM4 (/dev/ttyGS0) from pre-switch_root shell to Android-chroot shell

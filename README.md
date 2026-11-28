@@ -76,33 +76,44 @@ When the guest kernel boots with `initrd_shell.img`, the phone enumerates over U
 
 ---
 
-## 3. Booting Android 13 (LineageOS 20.0 GSI over USB-NBD)
+## 3. Booting Android 13 (LineageOS 20.0 GSI)
 
-Current Android 13 bring-up runs **LineageOS 20.0 (`arm64_bvN`, Android 13)** completely volatile over 426 Mbps USB-NCM NBD, mounting Stock `vendor_a` / `odm_a` / `oem_a` strictly read-only (`BLKROSET=1` on all `/dev/sd*`).
+LineageOS 20.0 (`arm64_bvN`, Android 13) can boot **completely standalone from internal UFS storage** (no PC or USB cable needed after one-time image setup) OR over USB-NBD for PC development. Stock `vendor_a` / `odm_a` / `oem_a` are mounted strictly read-only, and every physical UFS partition except `sda84` (accessed strictly inside verified pinned `dm-linear` extents) is kernel-locked `BLKROSET=1`.
 
-### Setup & Boot
+### Option A — Untethered Internal UFS Boot (`/data/kexec_gsi/`, Recommended)
 
-1. **Guest kernel requirements:** Enable `CONFIG_BLK_DEV_NBD=y`, `CONFIG_EXT4_FS_SECURITY=y`, `CONFIG_EXT4_FS_POSIX_ACL=y`, `CONFIG_DM_SNAPSHOT=y`, plus warm-kexec fixes (`msm_qmp.c`, Adreno 660 RSCC wakeup in `adreno_a6xx_{gmu,hwsched}.c`, `gpi.c` stale channel teardown, and `subsys-pil-tz.c` SMP2P `force_stop` + `pas_shutdown` + `ignore_ssr_failure`).
-2. **Build `initrd_android.img`** and push it to `/data/kexec/initrd_android.img`:
+Stock `/data` (`/dev/block/dm-41` on `sda84`) uses hardware `dm-default-key` (`aes-xts-plain64`, `wrappedkey_v0`). `kexec_mod_arm64.ko` reads the live per-boot ephemeral HWKM wrapped key from `/proc/kexec_dm_key` into a RAM-only `tmpfs` initrd overlay (never written to disk), and `init_android.sh` recreates `dm-default-key` + `dm-linear` over pinned F2FS extents (`F2FS_IOC_SET_PIN_FILE`) natively via Qualcomm HWKM (no `qseecomd` needed).
+
+**One-time setup (on Stock Android with `su`):**
+1. Build and push `initrd_android.img`, `boot_kexec.sh`, `f2fs_pin_check`, `busybox`, and updated `kexec_mod_arm64.ko` to `/data/kexec/`:
    ```bash
    bash tools/kexec-launcher/build_initrd_android.sh
-   adb push initrd_android.img /data/local/tmp/
-   adb shell "su -c 'cp /data/local/tmp/initrd_android.img /data/kexec/initrd_android.img'"
    ```
-3. **Prepare virtual disk images on your PC** (`system.img` from LineageOS 20.0 `arm64_bvN`, plus empty ext4 `userdata.img`, `metadata.img`, `persist.img`) and start an NBD server listening on `0.0.0.0:10809` exporting `system` (RO), `userdata`, `metadata`, and `persist`.
-4. **Boot into `initrd_android`:**
+2. Create a top-level **unencrypted** `/data/kexec_gsi/` directory (do **not** use `/data/local/tmp/`, which is `fscrypt`-encrypted) and stage your 4 ext4 images (`system.img`, `userdata.img`, `metadata.img`, `persist.img`) using `f2fs_pin_check copy` (enforces ≥ 10 GiB free headroom on Stock `/data`, pins before writing, and verifies zero holes/unwritten/`fscrypt` extents):
+   ```sh
+   su -c 'mkdir -p /data/kexec_gsi'
+   # For each of system, userdata, metadata, persist (after pushing to /data/local/tmp/<name>.img):
+   su -c '/data/kexec/f2fs_pin_check copy /data/local/tmp/system.img /data/kexec_gsi/system.img 10 > /dev/null && rm -f /data/local/tmp/system.img'
+   ```
+   *(Never run `mke2fs` directly on a pinned F2FS file — format first in a temp file and copy via `f2fs_pin_check copy`.)*
+3. **Dry-run verify (optional):**
+   ```sh
+   su -c '/data/kexec/boot_kexec.sh --ufs --stage-only'
+   ```
+4. **Boot LineageOS 20.0 hands-free (works from Termux with no PC/USB cable):**
+   ```sh
+   su -c '/data/kexec/boot_kexec.sh --ufs --boot'
+   ```
+   `boot_kexec.sh --ufs` re-verifies all 4 pinned `FIEMAP` tables before every boot, packs the ephemeral key + extents in RAM, and auto-boots straight into LineageOS 20.0 (~70 s to desktop). Pass `--hold` if you want to pause at `telnet 192.168.7.2:2323` before `switch_root`.
+
+### Option B — PC USB-NBD Boot (Development Fallback)
+
+1. Serve `system.img` (RO), `userdata.img`, `metadata.img`, and `persist.img` on PC via NBD on `0.0.0.0:10809`.
+2. Boot into `initrd_android`:
    ```sh
    adb shell "su -c '/data/kexec/boot_kexec.sh --android --boot'"
    ```
-5. The phone enumerates as composite **USB NCM (`192.168.7.2`, DHCP leases `192.168.7.1` to PC) + USB Serial (`COMx`)**, attaches `/dev/nbd0..3`, sets up RAM overlays (VINTF/QSEE masking, `RT_TABLE_LOCAL` route pinning, PureSoft KeyMint RAM patch), and waits for `/dev/.kexec_go` (solid green LED).
-6. **Start Android `init`:**
-   ```sh
-   # Connect via telnet 192.168.7.2:2323 (or USB serial) and run:
-   touch /dev/.kexec_go
-   ```
-   After `switch_root`, a root shell inside the Android root namespace stays available on `telnet 192.168.7.2:2324` and USB serial.
-
-> **Storage note:** Stock `/data` (`/dev/block/dm-41` over `sda84`) uses hardware `dm-default-key` (`wrappedkey_v0`) encryption, so the guest kernel cannot mount raw `sda84` extents without QSEE. Untethered (no-PC) boot will require a MicroSD (`mmcblk0`) loader.
+3. Connect via `telnet 192.168.7.2:2323` (or USB serial) and run `touch /dev/.kexec_go`. Post-boot root shell stays on `telnet 192.168.7.2:2324`.
 
 ---
 

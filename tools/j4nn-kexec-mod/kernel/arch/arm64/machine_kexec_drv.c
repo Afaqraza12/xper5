@@ -29,6 +29,9 @@ MODULE_VERSION("1.1");
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/sched.h>
+#include <linux/device-mapper.h>
+#include <linux/bio-crypt-ctx.h>
+#include "../../kexec_compat.h"
 
 static int detect_el2 = 0;
 module_param(detect_el2, int, 0);
@@ -202,6 +205,96 @@ static int kexec_secure_pages_show(struct seq_file *m, void *v)
 }
 
 static struct proc_dir_entry *kexec_secure_pages_proc;
+static struct proc_dir_entry *kexec_dm_key_proc;
+
+struct kexec_default_key_c {
+	struct dm_dev *dev;
+	sector_t start;
+	const char *cipher_string;
+	u64 iv_offset;
+	unsigned int sector_size;
+	unsigned int sector_bits;
+	struct blk_crypto_key key;
+	bool is_hw_wrapped;
+	u64 max_dun;
+};
+
+__attribute__((no_sanitize("cfi")))
+static int kexec_dm_key_show(struct seq_file *m, void *v)
+{
+	typedef struct mapped_device *(*dm_get_md_fn)(dev_t dev);
+	typedef struct dm_table *(*dm_get_live_table_fn)(struct mapped_device *md, int *srcu_idx);
+	typedef void (*dm_put_live_table_fn)(struct mapped_device *md, int srcu_idx);
+	typedef struct dm_target *(*dm_table_get_target_fn)(struct dm_table *t, unsigned int index);
+	typedef void (*dm_put_fn)(struct mapped_device *md);
+
+	dm_get_md_fn fn_get_md = (dm_get_md_fn)find_symbol_via_kprobe("dm_get_md");
+	dm_get_live_table_fn fn_get_tbl = (dm_get_live_table_fn)find_symbol_via_kprobe("dm_get_live_table");
+	dm_put_live_table_fn fn_put_tbl = (dm_put_live_table_fn)find_symbol_via_kprobe("dm_put_live_table");
+	dm_table_get_target_fn fn_get_tgt = (dm_table_get_target_fn)find_symbol_via_kprobe("dm_table_get_target");
+	dm_put_fn fn_put = (dm_put_fn)find_symbol_via_kprobe("dm_put");
+	unsigned int minor;
+	int found = 0;
+
+	if (!fn_get_md || !fn_get_tbl || !fn_put_tbl || !fn_get_tgt || !fn_put) {
+		seq_printf(m, "# error: missing dm symbols (%p %p %p %p %p)\n",
+			   fn_get_md, fn_get_tbl, fn_put_tbl, fn_get_tgt, fn_put);
+		return 0;
+	}
+
+	for (minor = 0; minor < 64; minor++) {
+		struct mapped_device *md = fn_get_md(MKDEV(253, minor));
+		struct dm_table *tbl;
+		struct dm_target *ti;
+		int srcu_idx = 0;
+
+		if (!md)
+			continue;
+
+		tbl = fn_get_tbl(md, &srcu_idx);
+		if (tbl) {
+			ti = fn_get_tgt(tbl, 0);
+			if (ti && ti->type && ti->type->name &&
+			    !strcmp(ti->type->name, "default-key") &&
+			    ti->private) {
+				struct kexec_default_key_c *dkc = ti->private;
+				unsigned int i;
+
+				if (dkc->sector_size == 4096 &&
+				    dkc->sector_bits == 12 &&
+				    dkc->key.data_unit_size == 4096 &&
+				    dkc->key.data_unit_size_bits == 12 &&
+				    dkc->key.size > 0 &&
+				    dkc->key.size <= BLK_CRYPTO_MAX_WRAPPED_KEY_SIZE) {
+					seq_printf(m, "dm-%u %llu %s %llu %llu %u %u %u ",
+						   minor,
+						   (unsigned long long)ti->len,
+						   dkc->cipher_string ? dkc->cipher_string : "unknown",
+						   (unsigned long long)dkc->iv_offset,
+						   (unsigned long long)dkc->start,
+						   dkc->sector_size,
+						   dkc->key.is_hw_wrapped ? 1U : 0U,
+						   dkc->key.size);
+					for (i = 0; i < dkc->key.size; i++)
+						seq_printf(m, "%02x", dkc->key.raw[i]);
+					seq_putc(m, '\n');
+					found++;
+				} else {
+					seq_printf(m, "# dm-%u default-key layout mismatch: ss=%u sb=%u dus=%u dusb=%u ks=%u hw=%u\n",
+						   minor, dkc->sector_size, dkc->sector_bits,
+						   dkc->key.data_unit_size, dkc->key.data_unit_size_bits,
+						   dkc->key.size, dkc->key.is_hw_wrapped ? 1U : 0U);
+				}
+			}
+			fn_put_tbl(md, srcu_idx);
+		}
+		fn_put(md);
+	}
+
+	if (!found)
+		seq_puts(m, "# no default-key dm target found\n");
+	return 0;
+}
 
 static int __init
 kexecmod_arm64_init(void)
@@ -240,6 +333,12 @@ kexecmod_arm64_init(void)
 		pr_warn("Failed to create /proc/kexec_secure_pages\n");
 	}
 
+	kexec_dm_key_proc = proc_create_single("kexec_dm_key", 0400, NULL,
+					       kexec_dm_key_show);
+	if (!kexec_dm_key_proc) {
+		pr_warn("Failed to create /proc/kexec_dm_key\n");
+	}
+
 	return 0;
 }
 
@@ -248,6 +347,10 @@ module_init(kexecmod_arm64_init)
 static void __exit
 kexecmod_arm64_exit(void)
 {
+	if (kexec_dm_key_proc) {
+		remove_proc_entry("kexec_dm_key", NULL);
+		kexec_dm_key_proc = NULL;
+	}
 	if (kexec_secure_pages_proc) {
 		remove_proc_entry("kexec_secure_pages", NULL);
 		kexec_secure_pages_proc = NULL;
