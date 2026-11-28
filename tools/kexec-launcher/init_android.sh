@@ -47,10 +47,15 @@ log "========================================================"
 
 # Detect Internal-UFS mode (/etc/kexec_ufs/ injected in RAM-only CPIO overlay by boot_kexec.sh --ufs)
 UFS_MODE=0
+HOLD_UFS=0
+NATIVE_USB=0
 if [ -f /etc/kexec_ufs/dm_key.txt ] && [ -f /etc/kexec_ufs/system.ext ] && \
    [ -f /etc/kexec_ufs/userdata.ext ] && [ -f /etc/kexec_ufs/metadata.ext ] && \
    [ -f /etc/kexec_ufs/persist.ext ]; then
     UFS_MODE=1
+    [ -f /etc/kexec_ufs/hold ] && HOLD_UFS=1
+    # In hands-free --ufs mode (without --hold), hand USB gadget control to Android for native MTP + ADB!
+    [ "$HOLD_UFS" -eq 0 ] && NATIVE_USB=1
 fi
 
 # 0.5. SAFETY HARDWARE LOCK + Early ADSP warm-kexec bring-up BEFORE USB gadget / NBD!
@@ -117,64 +122,73 @@ else
     log "WARN: could not mount /dev/sda57 RO for early ADSP firmware"
 fi
 
-# 1. Bring up Composite USB Gadget: CDC-ACM (COMx) + CDC-NCM (426 Mbps Ethernet)
-G=/sys/kernel/config/usb_gadget/g1
-$BB mkdir -p $G $G/strings/0x409 $G/configs/c.1/strings/0x409
-$BB echo 0x1d6b > $G/idVendor
-$BB echo 0x0105 > $G/idProduct
-$BB echo 0x0200 > $G/bcdUSB
-$BB echo 0xef > $G/bDeviceClass
-$BB echo 0x02 > $G/bDeviceSubClass
-$BB echo 0x01 > $G/bDeviceProtocol
-$BB echo "XperiaKexec" > $G/strings/0x409/manufacturer
-$BB echo "Xperia5III-Linux-ACM+NCM" > $G/strings/0x409/product
-$BB echo "PDX214KEXEC2" > $G/strings/0x409/serialnumber
-$BB echo "ACM+NCM" > $G/configs/c.1/strings/0x409/configuration
-$BB echo 250 > $G/configs/c.1/MaxPower
-
-$BB mkdir -p $G/functions/acm.usb0 $G/functions/ncm.usb0
-$BB ln -s $G/functions/acm.usb0 $G/configs/c.1/ 2>/dev/null || true
-$BB ln -s $G/functions/ncm.usb0 $G/configs/c.1/ 2>/dev/null || true
-
-UDC=$($BB ls /sys/class/udc 2>/dev/null | $BB grep -v dummy | $BB head -n 1)
-[ -z "$UDC" ] && UDC="a600000.dwc3"
-BIND_ERR=$($BB echo "$UDC" > $G/UDC 2>&1); BIND_RC=$?
-log "UDC bind [$UDC] rc=$BIND_RC ($BIND_ERR)"
-MODE_ERR=$($BB echo peripheral > /sys/devices/platform/soc/a600000.ssusb/mode 2>&1); MODE_RC=$?
-log "SSUSB mode=peripheral rc=$MODE_RC ($MODE_ERR)"
-
-# Wait up to 3s for usb0 netdev to appear, then configure 192.168.7.2/24 + udhcpd
+# 1. USB Gadget setup:
+#    - NATIVE_USB=1 (--ufs hands-free): leave configfs clean for Android init (native MTP + USB ADB!),
+#      only ensure a600000.ssusb is in peripheral mode so USB works even if UCSI/ADSP is offline.
+#    - NATIVE_USB=0 (USB-NBD or --ufs --hold): bring up Composite ACM (COMx) + NCM (426 Mbps Ethernet).
 USB_IF=""
-w=0
-while [ "$w" -lt 6 ]; do
-    for cand in usb0 ncm0; do
-        if [ -d "/sys/class/net/$cand" ]; then
-            USB_IF="$cand"
-            break
-        fi
-    done
-    [ -n "$USB_IF" ] && break
-    w=$((w + 1))
-    $BB usleep 500000 2>/dev/null || $BB sleep 1
-done
+if [ "$NATIVE_USB" -eq 1 ]; then
+    MODE_ERR=$($BB echo peripheral > /sys/devices/platform/soc/a600000.ssusb/mode 2>&1); MODE_RC=$?
+    log "NATIVE_USB=1: Leaving configfs clean for Android MTP+ADB (SSUSB mode=peripheral rc=$MODE_RC $MODE_ERR)"
+    $BB ip link set lo up 2>/dev/null || $BB ifconfig lo 127.0.0.1 up 2>/dev/null || true
+    $BB umount /sys/kernel/config 2>/dev/null || true
+else
+    G=/sys/kernel/config/usb_gadget/g1
+    $BB mkdir -p $G $G/strings/0x409 $G/configs/c.1/strings/0x409
+    $BB echo 0x1d6b > $G/idVendor
+    $BB echo 0x0105 > $G/idProduct
+    $BB echo 0x0200 > $G/bcdUSB
+    $BB echo 0xef > $G/bDeviceClass
+    $BB echo 0x02 > $G/bDeviceSubClass
+    $BB echo 0x01 > $G/bDeviceProtocol
+    $BB echo "XperiaKexec" > $G/strings/0x409/manufacturer
+    $BB echo "Xperia5III-Linux-ACM+NCM" > $G/strings/0x409/product
+    $BB echo "PDX214KEXEC2" > $G/strings/0x409/serialnumber
+    $BB echo "ACM+NCM" > $G/configs/c.1/strings/0x409/configuration
+    $BB echo 250 > $G/configs/c.1/MaxPower
 
-log "Netdevs: $($BB ls /sys/class/net 2>/dev/null | $BB tr '\n' ' ') | USB_IF=[$USB_IF] | UDC_STATE=$($BB cat /sys/class/udc/$UDC/state 2>/dev/null)"
-$BB ip link set lo up 2>/dev/null || $BB ifconfig lo 127.0.0.1 up 2>/dev/null || true
-if [ -n "$USB_IF" ]; then
-    $BB ip addr flush dev "$USB_IF" 2>/dev/null || true
-    $BB ip addr add 192.168.7.2/24 dev "$USB_IF" 2>/dev/kmsg || true
-    $BB ip link set "$USB_IF" up 2>/dev/kmsg || true
-    $BB ifconfig "$USB_IF" 192.168.7.2 netmask 255.255.255.0 up 2>/dev/kmsg || true
-    # Pin 192.168.7.0/24 + 192.168.7.1/32 in RT_TABLE_LOCAL (255, matched by rule 0 before netd!)
-    # and add pref 100/101 ip rules above Android netd's 10000..32000 unreachable policy rules!
-    $BB echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true
-    $BB echo 0 > "/proc/sys/net/ipv4/conf/$USB_IF/rp_filter" 2>/dev/null || true
-    $BB ip route replace 192.168.7.1/32 dev "$USB_IF" src 192.168.7.2 table 255 2>/dev/kmsg || true
-    $BB ip route replace 192.168.7.0/24 dev "$USB_IF" src 192.168.7.2 table 255 2>/dev/kmsg || true
-    $BB ip rule add pref 100 to 192.168.7.0/24 lookup 254 2>/dev/kmsg || true
-    $BB ip rule add pref 101 from 192.168.7.0/24 lookup 254 2>/dev/kmsg || true
-    log "IF_ADDR: $($BB ip -4 addr show dev "$USB_IF" 2>/dev/null | $BB tr '\n' ' ')"
-    cat << DHCPEOF > /dev/.kexec_udhcpd.conf
+    $BB mkdir -p $G/functions/acm.usb0 $G/functions/ncm.usb0
+    $BB ln -s $G/functions/acm.usb0 $G/configs/c.1/ 2>/dev/null || true
+    $BB ln -s $G/functions/ncm.usb0 $G/configs/c.1/ 2>/dev/null || true
+
+    UDC=$($BB ls /sys/class/udc 2>/dev/null | $BB grep -v dummy | $BB head -n 1)
+    [ -z "$UDC" ] && UDC="a600000.dwc3"
+    BIND_ERR=$($BB echo "$UDC" > $G/UDC 2>&1); BIND_RC=$?
+    log "UDC bind [$UDC] rc=$BIND_RC ($BIND_ERR)"
+    MODE_ERR=$($BB echo peripheral > /sys/devices/platform/soc/a600000.ssusb/mode 2>&1); MODE_RC=$?
+    log "SSUSB mode=peripheral rc=$MODE_RC ($MODE_ERR)"
+
+    # Wait up to 3s for usb0 netdev to appear, then configure 192.168.7.2/24 + udhcpd
+    w=0
+    while [ "$w" -lt 6 ]; do
+        for cand in usb0 ncm0; do
+            if [ -d "/sys/class/net/$cand" ]; then
+                USB_IF="$cand"
+                break
+            fi
+        done
+        [ -n "$USB_IF" ] && break
+        w=$((w + 1))
+        $BB usleep 500000 2>/dev/null || $BB sleep 1
+    done
+
+    log "Netdevs: $($BB ls /sys/class/net 2>/dev/null | $BB tr '\n' ' ') | USB_IF=[$USB_IF] | UDC_STATE=$($BB cat /sys/class/udc/$UDC/state 2>/dev/null)"
+    $BB ip link set lo up 2>/dev/null || $BB ifconfig lo 127.0.0.1 up 2>/dev/null || true
+    if [ -n "$USB_IF" ]; then
+        $BB ip addr flush dev "$USB_IF" 2>/dev/null || true
+        $BB ip addr add 192.168.7.2/24 dev "$USB_IF" 2>/dev/kmsg || true
+        $BB ip link set "$USB_IF" up 2>/dev/kmsg || true
+        $BB ifconfig "$USB_IF" 192.168.7.2 netmask 255.255.255.0 up 2>/dev/kmsg || true
+        # Pin 192.168.7.0/24 + 192.168.7.1/32 in RT_TABLE_LOCAL (255, matched by rule 0 before netd!)
+        # and add pref 100/101 ip rules above Android netd's 10000..32000 unreachable policy rules!
+        $BB echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true
+        $BB echo 0 > "/proc/sys/net/ipv4/conf/$USB_IF/rp_filter" 2>/dev/null || true
+        $BB ip route replace 192.168.7.1/32 dev "$USB_IF" src 192.168.7.2 table 255 2>/dev/kmsg || true
+        $BB ip route replace 192.168.7.0/24 dev "$USB_IF" src 192.168.7.2 table 255 2>/dev/kmsg || true
+        $BB ip rule add pref 100 to 192.168.7.0/24 lookup 254 2>/dev/kmsg || true
+        $BB ip rule add pref 101 from 192.168.7.0/24 lookup 254 2>/dev/kmsg || true
+        log "IF_ADDR: $($BB ip -4 addr show dev "$USB_IF" 2>/dev/null | $BB tr '\n' ' ')"
+        cat << DHCPEOF > /dev/.kexec_udhcpd.conf
 start 192.168.7.1
 end 192.168.7.1
 interface $USB_IF
@@ -182,47 +196,46 @@ opt subnet 255.255.255.0
 opt lease 86400
 lease_file /dev/.kexec_udhcpd.leases
 DHCPEOF
-    $BB touch /dev/.kexec_udhcpd.leases
-    "$KBB" udhcpd -f /dev/.kexec_udhcpd.conf >/dev/kmsg 2>&1 &
-    log "USB_IF=$USB_IF configured at 192.168.7.2/24 (table 255 pinned) + udhcpd offering 192.168.7.1"
-    # Live /dev/kmsg stream to PC kmsg_receiver:10810 (from t=0.000s, survives switch_root)
-    (
-        while true; do
-            "$KBB" cat /dev/kmsg 2>/dev/null | "$KBB" nc 192.168.7.1 10810 2>/dev/null || true
-            "$KBB" sleep 1
-        done
-    ) &
-else
-    log "ERROR: No usb0/ncm0 interface appeared!"
-fi
+        $BB touch /dev/.kexec_udhcpd.leases
+        "$KBB" udhcpd -f /dev/.kexec_udhcpd.conf >/dev/kmsg 2>&1 &
+        log "USB_IF=$USB_IF configured at 192.168.7.2/24 (table 255 pinned) + udhcpd offering 192.168.7.1"
+        # Live /dev/kmsg stream to PC kmsg_receiver:10810 (from t=0.000s, survives switch_root)
+        (
+            while true; do
+                "$KBB" cat /dev/kmsg 2>/dev/null | "$KBB" nc 192.168.7.1 10810 2>/dev/null || true
+                "$KBB" sleep 1
+            done
+        ) &
+    else
+        log "ERROR: No usb0/ncm0 interface appeared!"
+    fi
 
-# Spawn persistent debug root shells (pre-switch_root COM4 + telnet :2323)
-(
-    $BB sleep 1
-    "$KBB" telnetd -p 2323 -l /dev/.kexec_bin/sh 2>/dev/null || true
-    if [ ! -c /dev/ttyGS0 ] && [ -r /sys/class/tty/ttyGS0/dev ]; then
-        DEVNUM=$($BB cat /sys/class/tty/ttyGS0/dev)
-        $BB mknod -m 666 /dev/ttyGS0 c "${DEVNUM%:*}" "${DEVNUM#*:}" 2>/dev/null || true
-    fi
-    if [ -c /dev/ttyGS0 ]; then
-        $BB echo $$ > /dev/.kexec_tty_pid
-        while [ ! -f /dev/.kexec_go ]; do
-            "$KBB" stty -F /dev/ttyGS0 115200 cs8 -cstopb -parenb echo icrnl onlcr 2>/dev/null || true
-            "$KBB" setsid /dev/.kexec_bin/sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
-            "$KBB" sleep 1
-        done
-    fi
-) &
+    # Spawn persistent debug root shells (pre-switch_root COM4 + telnet :2323)
+    (
+        $BB sleep 1
+        "$KBB" telnetd -p 2323 -l /dev/.kexec_bin/sh 2>/dev/null || true
+        if [ ! -c /dev/ttyGS0 ] && [ -r /sys/class/tty/ttyGS0/dev ]; then
+            DEVNUM=$($BB cat /sys/class/tty/ttyGS0/dev)
+            $BB mknod -m 666 /dev/ttyGS0 c "${DEVNUM%:*}" "${DEVNUM#*:}" 2>/dev/null || true
+        fi
+        if [ -c /dev/ttyGS0 ]; then
+            $BB echo $$ > /dev/.kexec_tty_pid
+            while [ ! -f /dev/.kexec_go ]; do
+                "$KBB" stty -F /dev/ttyGS0 115200 cs8 -cstopb -parenb echo icrnl onlcr 2>/dev/null || true
+                "$KBB" setsid /dev/.kexec_bin/sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+                "$KBB" sleep 1
+            done
+        fi
+    ) &
+fi
 
 # 2. Re-apply hardware RO lock on physical UFS partitions
 lock_ufs_ro
 
 # 3. Attach GSI rootfs/userdata/metadata/persist via Internal-UFS (dm-default-key + pinned dm-linear)
 #    OR fallback to PC USB-NBD (192.168.7.1:10809)
-HOLD_UFS=0
 if [ "$UFS_MODE" -eq 1 ]; then
     log "INTERNAL-UFS MODE: Unlocking pinned /data/kexec_gsi/ extents via HWKM dm-default-key (zero PC/USB)..."
-    [ -f /etc/kexec_ufs/hold ] && HOLD_UFS=1
     read -r DM_NAME DM_LEN DM_CIPHER DM_IVOFF DM_START DM_SS DM_HW DM_KSIZE DM_HEXKEY < /etc/kexec_ufs/dm_key.txt
     M_UDATA=$(/bin/dm_setup default-key rw udata_dm "$DM_LEN" "$DM_CIPHER" "$DM_HEXKEY" /dev/sda84 "$DM_START" 2>/dev/kmsg)
     if [ -z "$M_UDATA" ]; then
@@ -320,17 +333,24 @@ $BB mount -t tmpfs -o noexec,nosuid,nodev,mode=0755,uid=0,gid=0 tmpfs /newroot/s
 $BB mount --bind /dev/.kexec_ovl/fstab.default /newroot/vendor/etc/fstab.default
 $BB mount --bind /dev/.kexec_empty_mods /newroot/vendor/lib/modules
 
-# Mask ALL system & vendor USB gadget teardown + flash-writing/bootctrl/TA/QSEE-TZ/OTA-verifier services!
+# Mask USB gadget teardown services ONLY when usb0/NBD debug gadget is active (NATIVE_USB=0)
+if [ "$NATIVE_USB" -eq 0 ]; then
+    for rc in \
+        /newroot/system/etc/init/hw/init.usb.configfs.rc \
+        /newroot/system/etc/init/hw/init.usb.rc \
+        /newroot/system/etc/init/usbd.rc \
+        /newroot/vendor/etc/init/hw/init.qcom.usb.rc \
+        /newroot/vendor/etc/init/init.sony.usb.rc \
+        /newroot/vendor/etc/init/android.hardware.usb@1.2-service-qti.rc; do
+        [ -f "$rc" ] && $BB mount --bind /dev/.kexec_ovl/empty.rc "$rc"
+    done
+fi
+
+# Mask flash-writing/bootctrl/TA/QSEE-TZ/OTA-verifier services!
 for rc in \
-    /newroot/system/etc/init/hw/init.usb.configfs.rc \
-    /newroot/system/etc/init/hw/init.usb.rc \
-    /newroot/system/etc/init/usbd.rc \
     /newroot/system/etc/init/update_verifier.rc \
     /newroot/system/etc/init/update_engine.rc \
-    /newroot/vendor/etc/init/hw/init.qcom.usb.rc \
-    /newroot/vendor/etc/init/init.sony.usb.rc \
     /newroot/vendor/etc/init/init.sony.usb.eng.rc \
-    /newroot/vendor/etc/init/android.hardware.usb@1.2-service-qti.rc \
     /newroot/vendor/etc/init/android.hardware.boot@1.1-service.rc \
     /newroot/vendor/etc/init/qseecomd.rc \
     /newroot/vendor/etc/init/vendor.qti.hardware.qseecom@1.0-service.rc \
@@ -372,9 +392,12 @@ done
 # instead of blocking vold (IBootControl -> supportsCheckpoint -> system_server!) and UsbService (IUsb)!
 $BB printf '<manifest version="1.0" type="device"></manifest>\n' > /dev/.kexec_ovl/empty_manifest.xml
 $BB chmod 644 /dev/.kexec_ovl/empty_manifest.xml
+if [ "$NATIVE_USB" -eq 0 ]; then
+    [ -f /newroot/vendor/etc/vintf/manifest/android.hardware.usb@1.2-service.xml ] && \
+        $BB mount --bind /dev/.kexec_ovl/empty_manifest.xml /newroot/vendor/etc/vintf/manifest/android.hardware.usb@1.2-service.xml
+fi
 for mf in \
     /newroot/vendor/etc/vintf/manifest/android.hardware.boot@1.1.xml \
-    /newroot/vendor/etc/vintf/manifest/android.hardware.usb@1.2-service.xml \
     /newroot/vendor/etc/vintf/manifest/manifest_android.hardware.drm@1.3-service.widevine.xml \
     /newroot/vendor/etc/vintf/manifest/vendor.somc.hardware.camera.provider.manifest.xml \
     /newroot/vendor/etc/vintf/manifest/vendor.somc.hardware.aidlmiscta-somc.xml; do
@@ -493,21 +516,23 @@ $BB mount --move /sys  /newroot/sys
         # Ensure DRM/GPU/ION & touchscreen/key input nodes stay accessible across ueventd coldboot
         "$BB" chmod 0666 /dev/dri/card0 /dev/dri/renderD128 /dev/kgsl-3d0 /dev/ion 2>/dev/null || true
         "$BB" chmod 0660 /dev/input/event* 2>/dev/null || true
-        if ! "$BB" ip -4 addr show dev usb0 2>/dev/null | "$BB" grep -q 192.168.7.2; then
-            "$BB" ip addr add 192.168.7.2/24 dev usb0 2>/dev/null || true
-            "$BB" ip link set usb0 up 2>/dev/null || true
-        fi
-        "$BB" ip route show table 255 2>/dev/null | "$BB" grep -q "192.168.7.1" || \
-            "$BB" ip route replace 192.168.7.1/32 dev usb0 src 192.168.7.2 table 255 2>/dev/null || true
-        "$BB" ip route show table 255 2>/dev/null | "$BB" grep -q "192.168.7.0/24" || \
-            "$BB" ip route replace 192.168.7.0/24 dev usb0 src 192.168.7.2 table 255 2>/dev/null || true
-        "$BB" ip rule show 2>/dev/null | "$BB" grep -q "192.168.7.0/24" || {
-            "$BB" ip rule add pref 100 to 192.168.7.0/24 lookup 254 2>/dev/null || true
-            "$BB" ip rule add pref 101 from 192.168.7.0/24 lookup 254 2>/dev/null || true
-        }
-        if [ -x /system/bin/iptables ]; then
-            /system/bin/iptables -C INPUT -i usb0 -j ACCEPT 2>/dev/null || /system/bin/iptables -I INPUT 1 -i usb0 -j ACCEPT 2>/dev/null || true
-            /system/bin/iptables -C OUTPUT -o usb0 -j ACCEPT 2>/dev/null || /system/bin/iptables -I OUTPUT 1 -o usb0 -j ACCEPT 2>/dev/null || true
+        if [ -d /sys/class/net/usb0 ]; then
+            if ! "$BB" ip -4 addr show dev usb0 2>/dev/null | "$BB" grep -q 192.168.7.2; then
+                "$BB" ip addr add 192.168.7.2/24 dev usb0 2>/dev/null || true
+                "$BB" ip link set usb0 up 2>/dev/null || true
+            fi
+            "$BB" ip route show table 255 2>/dev/null | "$BB" grep -q "192.168.7.1" || \
+                "$BB" ip route replace 192.168.7.1/32 dev usb0 src 192.168.7.2 table 255 2>/dev/null || true
+            "$BB" ip route show table 255 2>/dev/null | "$BB" grep -q "192.168.7.0/24" || \
+                "$BB" ip route replace 192.168.7.0/24 dev usb0 src 192.168.7.2 table 255 2>/dev/null || true
+            "$BB" ip rule show 2>/dev/null | "$BB" grep -q "192.168.7.0/24" || {
+                "$BB" ip rule add pref 100 to 192.168.7.0/24 lookup 254 2>/dev/null || true
+                "$BB" ip rule add pref 101 from 192.168.7.0/24 lookup 254 2>/dev/null || true
+            }
+            if [ -x /system/bin/iptables ]; then
+                /system/bin/iptables -C INPUT -i usb0 -j ACCEPT 2>/dev/null || /system/bin/iptables -I INPUT 1 -i usb0 -j ACCEPT 2>/dev/null || true
+                /system/bin/iptables -C OUTPUT -o usb0 -j ACCEPT 2>/dev/null || /system/bin/iptables -I OUTPUT 1 -o usb0 -j ACCEPT 2>/dev/null || true
+            fi
         fi
         if [ "$ticks" -lt 240 ]; then
             "$BB" usleep 250000 2>/dev/null || "$BB" sleep 1

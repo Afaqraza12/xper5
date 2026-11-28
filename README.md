@@ -128,6 +128,7 @@ Status legend: **Yes** = verified working, **No** = not working / masked in curr
 | Wi-Fi | **Yes** | `wlan0` connects normally |
 | Vibration / Haptics | **Yes** | Works |
 | Notification LED | **Yes** | Works |
+| USB MTP (File Transfer) & USB ADB | **Yes** | Native `ffs.mtp` + `ffs.adb` (`VID_0FCE&PID_520D`) in `--ufs` mode |
 | Camera | **No** | Camera HAL & CDSP masked in current baseline |
 | Modem / SIM / Cellular | **No** | Masked; `smp2p` warm-kexec `stop_ack` + EFS WIP |
 | Audio / Sound (Speaker / Mic / 3.5 mm) | **No** | Not working (depends on ADSP pass-#1 SMP2P fix) |
