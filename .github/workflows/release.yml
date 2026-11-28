@@ -13,6 +13,7 @@ on:
         options:
           - auto
           - all
+          - zip
           - kexec-mod
           - kexec-launcher
           - guest-kernel
@@ -72,6 +73,8 @@ jobs:
 
           if [ "$TARGET" = "all" ]; then
             KM=true; KL=true; GK=true; RK=true; RE=true; RA=true
+          elif [ "$TARGET" = "zip" ]; then
+            : # Skip all builds; publish job will repack existing release assets into xper5-prebuilts.zip
           elif [ "$TARGET" = "kexec-mod" ]; then
             KM=true
           elif [ "$TARGET" = "kexec-launcher" ]; then
@@ -117,7 +120,8 @@ jobs:
           fi
 
           ANY=false
-          if [ "$KM" = "true" ] || [ "$KL" = "true" ] || [ "$GK" = "true" ] || [ "$RK" = "true" ] || [ "$RE" = "true" ] || [ "$RA" = "true" ]; then
+          if [ "$KM" = "true" ] || [ "$KL" = "true" ] || [ "$GK" = "true" ] || [ "$RK" = "true" ] || [ "$RE" = "true" ] || [ "$RA" = "true" ] \
+             || [ "$TARGET" = "zip" ] || ! has_asset xper5-prebuilts.zip; then
             ANY=true
           fi
 
@@ -485,20 +489,51 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download built artifacts from this run
+      - name: Download built artifacts from this run (if any)
+        if: >-
+          needs.detect.outputs.kexec_mod == 'true' ||
+          needs.detect.outputs.kexec_launcher == 'true' ||
+          needs.detect.outputs.guest_kernel == 'true' ||
+          needs.detect.outputs.root_ksu == 'true' ||
+          needs.detect.outputs.root_exploit == 'true' ||
+          needs.detect.outputs.root_apk == 'true'
         uses: actions/download-artifact@v4
         with:
           pattern: dist-*
           path: release_assets
           merge-multiple: true
 
-      - name: Publish updated assets to rolling 'latest' release
+      - name: Assemble all-in-one xper5-prebuilts.zip & publish to rolling 'latest' release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          mkdir -p release_assets zip_raw zip_tree/prebuilt/kexec zip_tree/prebuilt/root
+
+          # Start from existing release assets (if release already exists), skipping old zip
+          if gh release view latest >/dev/null 2>&1; then
+            for asset in $(gh release view latest --json assets --jq '.assets[].name' | grep -v '^xper5-prebuilts\.zip$' || true); do
+              gh release download latest -p "$asset" -D zip_raw --clobber
+            done
+          fi
+
+          # Overlay any freshly built artifacts from this run
+          if [ -n "$(ls -A release_assets 2>/dev/null)" ]; then
+            cp -f release_assets/* zip_raw/
+          fi
+
+          # Arrange zip into prebuilt/{kexec,root}/ so unzipping at repo root works directly
+          for f in Image.xperia busybox f2fs_pin_check initrd_android.img initrd_shell.img kexec kexec_dtb_patch kexec_mod.ko kexec_mod_arm64.ko redir.so; do
+            [ -f "zip_raw/$f" ] && cp -f "zip_raw/$f" "zip_tree/prebuilt/kexec/$f"
+          done
+          for f in app-arm64-v8a-release.apk exploit_static kernelsu.ko; do
+            [ -f "zip_raw/$f" ] && cp -f "zip_raw/$f" "zip_tree/prebuilt/root/$f"
+          done
+
+          (cd zip_tree && zip -r -9 "$GITHUB_WORKSPACE/release_assets/xper5-prebuilts.zip" prebuilt)
           ls -lh release_assets/
-          NOTES="Automated rolling build from \`${GITHUB_SHA::7}\` (${GITHUB_REF_NAME}). Only components changed since the previous build were rebuilt and updated."
+
+          NOTES="Automated rolling build from \`${GITHUB_SHA::7}\` (${GITHUB_REF_NAME}). Download \`xper5-prebuilts.zip\` and unzip in the repo root (or let \`bash deploy.sh\` download individual assets automatically)."
           if ! gh release view latest >/dev/null 2>&1; then
             gh release create latest \
               --title "xper5 Latest Prebuilts" \
