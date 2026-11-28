@@ -1,0 +1,511 @@
+name: Build & Publish Rolling Release
+
+on:
+  push:
+    branches: [ main, master, kexec-debug ]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Which component(s) to rebuild'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - all
+          - kexec-mod
+          - kexec-launcher
+          - guest-kernel
+          - root-suite
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      kexec_mod:      ${{ steps.filter.outputs.kexec_mod }}
+      kexec_launcher: ${{ steps.filter.outputs.kexec_launcher }}
+      guest_kernel:   ${{ steps.filter.outputs.guest_kernel }}
+      root_ksu:       ${{ steps.filter.outputs.root_ksu }}
+      root_exploit:   ${{ steps.filter.outputs.root_exploit }}
+      root_apk:       ${{ steps.filter.outputs.root_apk }}
+      any:            ${{ steps.filter.outputs.any }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed components and missing release assets
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ github.event.inputs.target || 'auto' }}
+          BEFORE: ${{ github.event.before || '' }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          # Check which assets already exist in the rolling 'latest' release
+          EXISTING="$(gh release view latest --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          has_asset() { echo "$EXISTING" | grep -qx "$1"; }
+
+          CHANGED=""
+          if [ "${{ github.event_name }}" = "push" ]; then
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              CHANGED="$(git diff --name-only "$BEFORE" "$SHA" || true)"
+            elif git rev-parse HEAD~1 >/dev/null 2>&1; then
+              CHANGED="$(git diff --name-only HEAD~1 HEAD || true)"
+            fi
+          fi
+          echo "Changed files:"
+          echo "${CHANGED:-<none>}"
+
+          match() { echo "$CHANGED" | grep -qE "$1"; }
+
+          KM=false; KL=false; GK=false; RK=false; RE=false; RA=false
+
+          if [ "$TARGET" = "all" ]; then
+            KM=true; KL=true; GK=true; RK=true; RE=true; RA=true
+          elif [ "$TARGET" = "kexec-mod" ]; then
+            KM=true
+          elif [ "$TARGET" = "kexec-launcher" ]; then
+            KL=true
+          elif [ "$TARGET" = "guest-kernel" ]; then
+            GK=true
+          elif [ "$TARGET" = "root-suite" ]; then
+            RK=true; RE=true; RA=true
+          else
+            # kexec-mod: trigger on path change OR missing asset in 'latest' release
+            if match '^(kexec/mod/|device/sog05-5\.4\.210/(kernel_config|Module\.symvers|kheaders\.tar\.xz)$)' \
+               || ! has_asset kexec_mod.ko || ! has_asset kexec_mod_arm64.ko || ! has_asset redir.so || ! has_asset kexec; then
+              KM=true
+            fi
+
+            # kexec-launcher: trigger on path change OR missing asset
+            if match '^(kexec/launcher/|device/sog05-5\.4\.210/live_pdx214\.dtb$)' \
+               || ! has_asset kexec_dtb_patch || ! has_asset f2fs_pin_check || ! has_asset initrd_android.img || ! has_asset initrd_shell.img || ! has_asset busybox; then
+              KL=true
+            fi
+
+            # guest-kernel: trigger on kernel patch/config change OR missing Image.xperia
+            if match '^(kexec/kernel/|device/sog05-5\.4\.210/kernel_config$)' \
+               || ! has_asset Image.xperia; then
+              GK=true
+            fi
+
+            # root-ksu: trigger on ksu scripts/device headers change OR missing kernelsu.ko
+            if match '^(root/ksu/|device/sog05-5\.4\.210/(kernel_config|Module\.symvers|kheaders\.tar\.xz|kallsyms\.gz)$)' \
+               || ! has_asset kernelsu.ko; then
+              RK=true
+            fi
+
+            # root-exploit: trigger on root/exploit change OR missing exploit_static
+            if match '^root/exploit/' || ! has_asset exploit_static; then
+              RE=true
+            fi
+
+            # root-apk: trigger on apk/kspatch change, upstream root rebuild, OR missing apk
+            if match '^(root/apk/|root/kspatch/)' || [ "$RK" = "true" ] || [ "$RE" = "true" ] || ! has_asset app-arm64-v8a-release.apk; then
+              RA=true
+            fi
+          fi
+
+          ANY=false
+          if [ "$KM" = "true" ] || [ "$KL" = "true" ] || [ "$GK" = "true" ] || [ "$RK" = "true" ] || [ "$RE" = "true" ] || [ "$RA" = "true" ]; then
+            ANY=true
+          fi
+
+          {
+            echo "kexec_mod=$KM"
+            echo "kexec_launcher=$KL"
+            echo "guest_kernel=$GK"
+            echo "root_ksu=$RK"
+            echo "root_exploit=$RE"
+            echo "root_apk=$RA"
+            echo "any=$ANY"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Build plan: kexec_mod=$KM kexec_launcher=$KL guest_kernel=$GK root_ksu=$RK root_exploit=$RE root_apk=$RA any=$ANY"
+
+  kexec-mod:
+    needs: detect
+    if: needs.detect.outputs.kexec_mod == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            make bc bison flex libssl-dev libelf-dev xz-utils curl patch python3
+
+      - name: Cache Android Clang 11 (r383902b1)
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/clang-11
+          key: aosp-clang-r383902b1-v1
+
+      - name: Download Android Clang 11 (r383902b1)
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/clang-11
+          curl -fL --retry 3 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902b1.tar.gz" \
+            | tar -xz -C /tmp/clang-11
+
+      - name: Build kexec_mod*.ko, redir.so & kexec
+        run: |
+          CLANG_DIR=/tmp/clang-11/bin BUILD_ROOT=/tmp/kexec-build \
+            bash kexec/mod/build.sh --clean --with-kexec
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-kexec-mod
+          path: |
+            prebuilt/kexec/kexec_mod.ko
+            prebuilt/kexec/kexec_mod_arm64.ko
+            prebuilt/kexec/redir.so
+            prebuilt/kexec/kexec
+          if-no-files-found: error
+
+  kexec-launcher:
+    needs: detect
+    if: needs.detect.outputs.kexec_launcher == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            make curl tar bzip2 cpio gzip
+
+      - name: Sparse-checkout libfdt headers from kernel tree
+        run: |
+          git clone --depth=1 --filter=blob:none --sparse -b master_qcom_a13 \
+            https://github.com/Skyler1n/android_kernel_sony_sm8350.git /tmp/fdt_tree
+          git -C /tmp/fdt_tree sparse-checkout set scripts/dtc/libfdt
+
+      - name: Build busybox, kexec_dtb_patch, f2fs_pin_check & initrds
+        run: |
+          bash kexec/launcher/build_busybox.sh
+          FDT_DIR=/tmp/fdt_tree/scripts/dtc/libfdt bash kexec/launcher/build_dtb_patch.sh
+          bash kexec/launcher/build_initrd_android.sh
+          bash kexec/launcher/build_initrd_shell.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-kexec-launcher
+          path: |
+            prebuilt/kexec/busybox
+            prebuilt/kexec/kexec_dtb_patch
+            prebuilt/kexec/f2fs_pin_check
+            prebuilt/kexec/initrd_android.img
+            prebuilt/kexec/initrd_shell.img
+          if-no-files-found: error
+
+  guest-kernel:
+    needs: detect
+    if: needs.detect.outputs.guest_kernel == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            make bc bison flex libssl-dev libelf-dev xz-utils curl python3 device-tree-compiler
+
+      - name: Cache Android Clang 11 (r383902b1)
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/clang-11
+          key: aosp-clang-r383902b1-v1
+
+      - name: Download Android Clang 11 (r383902b1)
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/clang-11
+          curl -fL --retry 3 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902b1.tar.gz" \
+            | tar -xz -C /tmp/clang-11
+
+      - name: Build guest kernel Image.xperia (5.4.229)
+        run: |
+          CLANG_DIR=/tmp/clang-11/bin BUILD_ROOT=/tmp/kexec-build \
+            bash kexec/kernel/build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-guest-kernel
+          path: prebuilt/kexec/Image.xperia
+          if-no-files-found: error
+
+  root-ksu:
+    needs: detect
+    if: needs.detect.outputs.root_ksu == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu make bc bison flex libssl-dev libelf-dev xz-utils curl python3
+
+      - name: Cache Android Clang 11 (r383902b1)
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/clang-11
+          key: aosp-clang-r383902b1-v1
+
+      - name: Download Android Clang 11 (r383902b1)
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/clang-11
+          curl -fL --retry 3 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r48/clang-r383902b1.tar.gz" \
+            | tar -xz -C /tmp/clang-11
+
+      - name: Clone Sony SM8350 kernel tree & KernelSU-Next
+        run: |
+          git clone --depth=1 -b master_qcom_a13 https://github.com/Skyler1n/android_kernel_sony_sm8350.git kernel_tree
+          git clone --depth=1 -b legacy https://github.com/KernelSU-Next/KernelSU-Next.git ksu
+          grep -rl "preempt_enable_no_resched_notrace" ksu/kernel/ | xargs sed -i 's/preempt_enable_no_resched_notrace/preempt_enable_notrace/g'
+          sed -i 's/KSU_HAS_PATH_UMOUNT/KSU_DISABLE_PATH_UMOUNT/g' ksu/kernel/Kbuild
+          sed -i 's/#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)/#if 0 \&\& LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)/g' ksu/kernel/feature/kernel_umount.c
+          sed -i 's/setenforce(true);/\/* setenforce(true); *\//g' ksu/kernel/core/init.c
+          sed -i 's/kobject_del(&THIS_MODULE->mkobj.kobj);/\/* kobject_del(&THIS_MODULE->mkobj.kobj); *\//g' ksu/kernel/core/init.c
+          sed -i 's/#if defined(CONFIG_STACKPROTECTOR) &&/#if 0 \&\& defined(CONFIG_STACKPROTECTOR) \&\&/g' ksu/kernel/core/init.c
+          python3 root/ksu/patch_ksu.py ksu
+          cat << 'EOF' >> ksu/kernel/compat/kernel_compat.c
+          #ifndef BITMAP_FIRST_WORD_MASK
+          #define BITMAP_FIRST_WORD_MASK(start) (~0UL << ((start) & (BITS_PER_LONG - 1)))
+          #endif
+          unsigned long _find_next_bit(const unsigned long *addr1,
+                  const unsigned long *addr2, unsigned long nbits,
+                  unsigned long start, unsigned long invert, unsigned long le)
+          {
+              unsigned long tmp, mask;
+              if (start >= nbits)
+                  return nbits;
+              tmp = addr1[start / BITS_PER_LONG];
+              if (addr2)
+                  tmp &= addr2[start / BITS_PER_LONG];
+              tmp ^= invert;
+              mask = BITMAP_FIRST_WORD_MASK(start);
+              if (le)
+                  mask = swab(mask);
+              tmp &= mask;
+              start = round_down(start, BITS_PER_LONG);
+              while (!tmp) {
+                  start += BITS_PER_LONG;
+                  if (start >= nbits)
+                      return nbits;
+                  tmp = addr1[start / BITS_PER_LONG];
+                  if (addr2)
+                      tmp &= addr2[start / BITS_PER_LONG];
+                  tmp ^= invert;
+              }
+              if (le)
+                  tmp = swab(tmp);
+              return min(start + __ffs(tmp), nbits);
+          }
+          __attribute__((no_sanitize("cfi")))
+          void __cfi_slowpath_diag(unsigned long long id, void *ptr, void *diag) {}
+          __attribute__((no_sanitize("cfi")))
+          void __ubsan_handle_cfi_check_fail(void *data, void *ptr, void *vtable) {}
+          EOF
+          echo "ccflags-y += -fno-pic -mcmodel=large -fno-sanitize-trap=cfi -fsanitize-recover=cfi" >> ksu/kernel/Kbuild
+          echo "subdir-ccflags-y += -fno-pic -mcmodel=large -fno-sanitize-trap=cfi -fsanitize-recover=cfi" >> ksu/kernel/Kbuild
+
+      - name: Configure & build kernelsu.ko
+        run: |
+          export PATH="/tmp/clang-11/bin:$PATH"
+          cd kernel_tree
+          sed -i 's/SUBLEVEL = .*/SUBLEVEL = 210/' Makefile
+          cp ../device/sog05-5.4.210/kernel_config .config
+          echo "CONFIG_KSU=m" >> .config
+          echo "CONFIG_KSU_DEBUG=y" >> .config
+          sed -i 's/CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-qgki-g55a0c74ba38a"/' .config
+          sed -i 's/CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' .config
+          cp ../device/sog05-5.4.210/Module.symvers Module.symvers
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 olddefconfig
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 modules_prepare -j"$(nproc)"
+          tar -xf ../device/sog05-5.4.210/kheaders.tar.xz -C .
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 security/selinux/flask.h || {
+            clang -Iinclude/uapi -Iinclude -Isecurity/selinux/include scripts/selinux/genheaders/genheaders.c -o scripts/selinux/genheaders/genheaders
+            scripts/selinux/genheaders/genheaders security/selinux/flask.h security/selinux/av_permissions.h
+          }
+          cp -f security/selinux/flask.h security/selinux/include/flask.h || true
+          cp -f security/selinux/av_permissions.h security/selinux/include/av_permissions.h || true
+          echo '#define UTS_RELEASE "5.4.210-qgki-g55a0c74ba38a"' > include/generated/utsrelease.h
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 \
+            CONFIG_KSU=m CONFIG_KSU_KPROBES_HOOK=y CONFIG_KSU_DEBUG=y KBUILD_MODPOST_WARN=1 \
+            KSU_VERSION_OVERRIDE=34678 KSU_VERSION_TAG_OVERRIDE="v4.1.0" \
+            KCFLAGS="-fno-pic -mcmodel=large -fno-sanitize-trap=cfi -fsanitize-recover=cfi -DKSU_VERSION=34678" \
+            M="$GITHUB_WORKSPACE/ksu/kernel" modules -j"$(nproc)"
+          cd "$GITHUB_WORKSPACE"
+          KO_PATH="$(find ksu kernel_tree -name "kernelsu.ko" -print -quit)"
+          python3 root/ksu/resolve_symbols.py "$KO_PATH" device/sog05-5.4.210/kallsyms.gz device/sog05-5.4.210/Module.symvers
+          llvm-strip --strip-debug "$KO_PATH"
+          mkdir -p prebuilt/root
+          cp -f "$KO_PATH" prebuilt/root/kernelsu.ko
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-root-ksu
+          path: prebuilt/root/kernelsu.ko
+          if-no-files-found: error
+
+  root-exploit:
+    needs: detect
+    if: needs.detect.outputs.root_exploit == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27d
+
+      - name: Build exploit_static
+        run: |
+          make -C root/exploit PROJECT=sog05-5.4.210 NDK_ROOT="${{ steps.setup-ndk.outputs.ndk-path }}" -j2 bin
+          mkdir -p prebuilt/root
+          cp -f root/exploit/build/sog05-5.4.210/bin/exploit_static prebuilt/root/exploit_static
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-root-exploit
+          path: prebuilt/root/exploit_static
+          if-no-files-found: error
+
+  root-apk:
+    needs: [ detect, root-ksu, root-exploit ]
+    if: always() && needs.detect.outputs.root_apk == 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27d
+
+      - name: Download newly built kernelsu.ko (if rebuilt)
+        if: needs.detect.outputs.root_ksu == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-root-ksu
+          path: prebuilt/root
+
+      - name: Download newly built exploit_static (if rebuilt)
+        if: needs.detect.outputs.root_exploit == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-root-exploit
+          path: prebuilt/root
+
+      - name: Fetch unchanged payloads from latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p prebuilt/root
+          [ -f prebuilt/root/kernelsu.ko ] || gh release download latest -p kernelsu.ko -D prebuilt/root
+          [ -f prebuilt/root/exploit_static ] || gh release download latest -p exploit_static -D prebuilt/root
+
+      - name: Install Android SDK & Gradle 8.9
+        run: |
+          set -e
+          SDK_ROOT="$HOME/android-sdk"
+          mkdir -p "$SDK_ROOT/cmdline-tools" "$HOME/gradle-dist"
+          curl -fL --retry 3 -o /tmp/cmdline-tools.zip \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools
+          mv /tmp/cmdline-tools/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          curl -fL --retry 3 -o /tmp/gradle.zip \
+            https://github.com/gradle/gradle-distributions/releases/download/v8.9.0/gradle-8.9-bin.zip
+          unzip -q /tmp/gradle.zip -d "$HOME/gradle-dist"
+          echo "$HOME/gradle-dist/gradle-8.9/bin" >> "$GITHUB_PATH"
+
+      - name: Build kspatch & assemble release APK
+        run: |
+          set -e
+          CC="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
+          "$CC" -O2 -static -o /tmp/kspatch root/kspatch/kspatch.c
+          DEST=root/apk/app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$DEST" root/apk/app/src/main/assets
+          cp prebuilt/root/exploit_static "$DEST/libgl.so"
+          cp /tmp/kspatch "$DEST/libkspatch.so"
+          cp prebuilt/root/kernelsu.ko root/apk/app/src/main/assets/kernelsu.ko
+          chmod +x "$DEST/libgl.so" "$DEST/libkspatch.so"
+          cd root/apk
+          gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-root-apk
+          path: root/apk/app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          if-no-files-found: error
+
+  publish:
+    needs: [ detect, kexec-mod, kexec-launcher, guest-kernel, root-ksu, root-exploit, root-apk ]
+    if: always() && needs.detect.outputs.any == 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built artifacts from this run
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: release_assets
+          merge-multiple: true
+
+      - name: Publish updated assets to rolling 'latest' release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -lh release_assets/
+          NOTES="Automated rolling build from \`${GITHUB_SHA::7}\` (${GITHUB_REF_NAME}). Only components changed since the previous build were rebuilt and updated."
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest \
+              --title "xper5 Latest Prebuilts" \
+              --notes "$NOTES" \
+              --target "$GITHUB_SHA" \
+              release_assets/*
+          else
+            gh release edit latest --target "$GITHUB_SHA" --notes "$NOTES"
+            gh release upload latest release_assets/* --clobber
+          fi
