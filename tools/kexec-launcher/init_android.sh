@@ -45,6 +45,52 @@ log "UDC_LS: $($BB ls -la /sys/class/udc 2>&1 | $BB tr '\n' ' ')"
 log "SSUSB:  $($BB ls /sys/devices/platform/soc/a600000.ssusb/mode 2>&1)"
 log "========================================================"
 
+# 0.5. IRON RULE HARDWARE LOCK + Early ADSP warm-kexec bring-up BEFORE USB gadget / NBD!
+# Wait briefly for UFS LUNs, lock ALL physical /dev/sd* strictly READ-ONLY (BLKROSET),
+# then boot ADSP from /dev/sda57 (RO) via /lib/firmware BEFORE a600000.dwc3 binds usb0.
+# This brings up pmic_glink (battery/usb/wireless), UCSI, and Q6 audio BEFORE NBD connects
+# (zero usb0 bounce during NBD) and BEFORE Android health@2.1-service probes power_supply!
+w=0
+while [ "$w" -lt 30 ] && [ ! -b /dev/sda57 ]; do
+    w=$((w + 1))
+    $BB usleep 100000 2>/dev/null || $BB sleep 1
+done
+for d in /dev/sd*; do
+    [ -b "$d" ] && $BB blockdev --setro "$d" 2>/dev/null || true
+done
+log "IRON RULE: All /dev/sd* UFS devices locked READ-ONLY (BLKROSET)"
+
+$BB mkdir -p /mnt_fw /lib
+if [ -b /dev/sda57 ] && $BB mount -t vfat -o ro,shortname=lower /dev/sda57 /mnt_fw 2>/dev/kmsg; then
+    $BB ln -sfn /mnt_fw/image /lib/firmware
+    $BB echo related > /sys/bus/msm_subsys/devices/subsys6/restart_level 2>/dev/null || true
+    log "Early ADSP warm-kexec boot starting..."
+    $BB echo 1 > /sys/kernel/boot_adsp/boot 2>/dev/kmsg || true
+    w=0
+    while [ "$w" -lt 15 ] && [ ! -d /sys/class/power_supply/battery ]; do
+        w=$((w + 1))
+        $BB usleep 200000 2>/dev/null || $BB sleep 1
+    done
+    if [ ! -d /sys/class/power_supply/battery ] && [ -w /sys/kernel/boot_adsp/ssr ]; then
+        log "Syncing ADSP GLINK-SMEM via RELATED SSR..."
+        $BB echo 1 > /sys/kernel/boot_adsp/ssr 2>/dev/kmsg || true
+        w=0
+        while [ "$w" -lt 30 ] && [ ! -d /sys/class/power_supply/battery ]; do
+            w=$((w + 1))
+            $BB usleep 200000 2>/dev/null || $BB sleep 1
+        done
+    fi
+    if [ -d /sys/class/power_supply/battery ]; then
+        log "ADSP + pmic_glink UP! battery=$($BB cat /sys/class/power_supply/battery/capacity 2>/dev/null)% status=$($BB cat /sys/class/power_supply/battery/status 2>/dev/null) uV=$($BB cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)"
+    else
+        log "WARN: /sys/class/power_supply/battery not ready after early ADSP boot"
+    fi
+    $BB rm -f /lib/firmware
+    $BB umount /mnt_fw 2>/dev/null || true
+else
+    log "WARN: could not mount /dev/sda57 RO for early ADSP firmware"
+fi
+
 # 1. Bring up Composite USB Gadget: CDC-ACM (COMx) + CDC-NCM (426 Mbps Ethernet)
 G=/sys/kernel/config/usb_gadget/g1
 $BB mkdir -p $G $G/strings/0x409 $G/configs/c.1/strings/0x409
