@@ -5,6 +5,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 DEVICE_DIR="${WORKSPACE_DIR}/device/sog05-5.4.210"
 
+adb_local_path() {
+    if command -v wslpath >/dev/null 2>&1 && [[ "$(readlink -f "$(command -v adb)")" == *.exe ]]; then
+        wslpath -w "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
 echo "=== Loading KernelSU LKM for Sony Xperia 5 III (SOG05) ==="
 
 KSU_KO="${WORKSPACE_DIR}/prebuilt/root/kernelsu.ko"
@@ -51,7 +59,7 @@ else
 fi
 
 echo "[*] Transferring dynamically adapted kernelsu.ko to /data/local/tmp/..."
-adb push "$WORK_KSU" /data/local/tmp/kernelsu.ko
+adb push "$(adb_local_path "$WORK_KSU")" /data/local/tmp/kernelsu.ko
 
 echo "[*] Cleaning up legacy Magisk artifacts from device..."
 adb shell "/data/local/tmp/su -c 'rm -rf /data/local/tmp/magisk* /data/adb/magisk'" 2>/dev/null || true
