@@ -148,6 +148,16 @@ if [ "$UFS_MODE" -eq 1 ]; then
             exit 1
         fi
     done
+    for img in system_ext product; do
+        IMG_PATH="$GSI_DIR/${img}.img"
+        if [ -f "$IMG_PATH" ]; then
+            if ! "$KDIR/f2fs_pin_check" verify "$IMG_PATH" "$DM_MAX_SEC" > "$UFS_TMP/etc/kexec_ufs/${img}.ext"; then
+                echo "[-] ABORT: FIEMAP/pin verification failed on $IMG_PATH!" >&2
+                rm -rf "$UFS_TMP"
+                exit 1
+            fi
+        fi
+    done
     [ "$UFS_HOLD" -eq 1 ] && touch "$UFS_TMP/etc/kexec_ufs/hold"
     (cd "$UFS_TMP" && "$KDIR/busybox" find etc | "$KDIR/busybox" cpio -o -H newc 2>/dev/null | "$KDIR/busybox" gzip -9 > "$UFS_TMP/overlay.cpio.gz")
     cat "$INITRD" "$UFS_TMP/overlay.cpio.gz" > "$UFS_TMP/initrd_combined.img"

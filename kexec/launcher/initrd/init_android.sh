@@ -234,6 +234,8 @@ lock_ufs_ro
 
 # 3. Attach GSI rootfs/userdata/metadata/persist via Internal-UFS (dm-default-key + pinned dm-linear)
 #    OR fallback to PC USB-NBD (192.168.7.1:10809)
+SYSEXT_DEV=""
+PROD_DEV=""
 if [ "$UFS_MODE" -eq 1 ]; then
     log "INTERNAL-UFS MODE: Unlocking pinned /data/kexec_gsi/ extents via HWKM dm-default-key (zero PC/USB)..."
     read -r DM_NAME DM_LEN DM_CIPHER DM_IVOFF DM_START DM_SS DM_HW DM_KSIZE DM_HEXKEY < /etc/kexec_ufs/dm_key.txt
@@ -250,6 +252,23 @@ if [ "$UFS_MODE" -eq 1 ]; then
     M_USR=$(/bin/dm_setup linear rw gsi_userdata /dev/block/kexec_udata_dm /etc/kexec_ufs/userdata.ext 2>/dev/kmsg)
     M_MET=$(/bin/dm_setup linear rw gsi_metadata /dev/block/kexec_udata_dm /etc/kexec_ufs/metadata.ext 2>/dev/kmsg)
     M_PER=$(/bin/dm_setup linear rw gsi_persist  /dev/block/kexec_udata_dm /etc/kexec_ufs/persist.ext  2>/dev/kmsg)
+
+    if [ -f /etc/kexec_ufs/system_ext.ext ]; then
+        M_SEXT=$(/bin/dm_setup linear ro gsi_system_ext /dev/block/kexec_udata_dm /etc/kexec_ufs/system_ext.ext 2>/dev/kmsg)
+        if [ -n "$M_SEXT" ]; then
+            $BB mknod -m 600 /dev/block/kexec_system_ext b "${M_SEXT%:*}" "${M_SEXT#*:}" 2>/dev/null || true
+            $BB blockdev --setro /dev/block/kexec_system_ext 2>/dev/null || true
+            SYSEXT_DEV=/dev/block/kexec_system_ext
+        fi
+    fi
+    if [ -f /etc/kexec_ufs/product.ext ]; then
+        M_PROD=$(/bin/dm_setup linear ro gsi_product /dev/block/kexec_udata_dm /etc/kexec_ufs/product.ext 2>/dev/kmsg)
+        if [ -n "$M_PROD" ]; then
+            $BB mknod -m 600 /dev/block/kexec_product b "${M_PROD%:*}" "${M_PROD#*:}" 2>/dev/null || true
+            $BB blockdev --setro /dev/block/kexec_product 2>/dev/null || true
+            PROD_DEV=/dev/block/kexec_product
+        fi
+    fi
 
     # Immediately wipe ephemeral HWKM key from initramfs RAM
     $BB rm -rf /etc/kexec_ufs
@@ -269,7 +288,7 @@ if [ "$UFS_MODE" -eq 1 ]; then
     SYS_DEV=/dev/block/kexec_system
     META_DEV=/dev/block/kexec_metadata
     PERS_DEV=/dev/block/kexec_persist
-    log "INTERNAL-UFS READY! dm-default-key=$M_UDATA sys=$M_SYS(RO) usr=$M_USR met=$M_MET per=$M_PER"
+    log "INTERNAL-UFS READY! dm-default-key=$M_UDATA sys=$M_SYS(RO) sext=$SYSEXT_DEV prod=$PROD_DEV usr=$M_USR met=$M_MET per=$M_PER"
 else
     # Wait for PC NBD server at 192.168.7.1:10809 (up to 90s; blink BLUE<->GREEN while waiting)
     NBD_HOST="192.168.7.1"
@@ -299,6 +318,12 @@ else
     /dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" userdata /dev/nbd1 >/dev/kmsg 2>&1 || log "WARN: userdata nbd1 failed"
     /dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" metadata /dev/nbd2 >/dev/kmsg 2>&1 || log "WARN: metadata nbd2 failed"
     /dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" persist  /dev/nbd3 >/dev/kmsg 2>&1 || log "WARN: persist nbd3 failed"
+    if /dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" system_ext /dev/nbd4 >/dev/kmsg 2>&1; then
+        SYSEXT_DEV=/dev/nbd4
+    fi
+    if /dev/.kexec_bin/nbd_client "$NBD_HOST" "$NBD_PORT" product /dev/nbd5 >/dev/kmsg 2>&1; then
+        PROD_DEV=/dev/nbd5
+    fi
     SYS_DEV=/dev/nbd0
     META_DEV=/dev/nbd2
     PERS_DEV=/dev/nbd3
@@ -312,9 +337,11 @@ $BB losetup -r -o 5529141248 /dev/loop1 /dev/sda83 >/dev/kmsg 2>&1 || log "ERROR
 $BB blockdev --setro /dev/loop0 2>/dev/null || true
 $BB blockdev --setro /dev/loop1 2>/dev/null || true
 
-# 5. Mount LineageOS 20 system.img (RO) + stock vendor/odm/oem (RO) + isolated metadata/persist
+# 5. Mount LineageOS 20 system.img (+ optional system_ext/product) (RO) + stock vendor/odm/oem (RO) + isolated metadata/persist
 # Plus ALL standard Android 13 first_stage_init tmpfs mounts (/mnt, /apex, /linkerconfig, /debug_ramdisk, /second_stage_resources)
 $BB mount -t ext4 -o ro "$SYS_DEV" /newroot || { led 255 0 0; log "ERROR: mount $SYS_DEV failed"; while true; do $BB sleep 60; done; }
+[ -n "$SYSEXT_DEV" ] && { $BB mount -t ext4 -o ro "$SYSEXT_DEV" /newroot/system_ext || log "ERROR: mount system_ext failed"; }
+[ -n "$PROD_DEV" ]   && { $BB mount -t ext4 -o ro "$PROD_DEV"   /newroot/product    || log "ERROR: mount product failed"; }
 $BB mount -t ext4 -o ro /dev/loop0 /newroot/vendor || log "ERROR: mount vendor_a failed"
 $BB mount -t ext4 -o ro /dev/loop1 /newroot/odm    || log "ERROR: mount odm_a failed"
 $BB mount -t ext4 -o ro /dev/sda66 /newroot/oem    || log "WARN: mount oem_a failed"
@@ -423,13 +450,26 @@ if [ -f /newroot/vendor/etc/vintf/manifest_lahaina.xml ]; then
     $BB mount --bind /dev/.kexec_ovl/manifest_lahaina.xml /newroot/vendor/etc/vintf/manifest_lahaina.xml
 fi
 
-# 4-byte volatile RAM patch on /system/lib64/libkm_compat.so (offset 0x29f30 = 171824):
-# Changes `cbz w0, 0x29fa0` (0x34000380) -> `tbz w0, #1, 0x29fa0` (0x36080380) inside
+# 4-byte volatile RAM patch on /system/lib64/libkm_compat.so (offset 0x29f30=171824 or 0x2e190=188816):
+# Changes `cbz w0, +0x70` (0x34000380 -> LE 80030034) -> `tbz w0, #1, +0x70` (0x36080380) inside
 # KeyMintDevice::createKeyMintDevice() so SecurityLevel::TRUSTED_ENVIRONMENT (1) falls back
 # to LineageOS's built-in PureSoft KeyMint (getSoftwareKeymintDevice) without TrustZone/QSEE!
 if [ -f /newroot/system/lib64/libkm_compat.so ]; then
     $BB cp /newroot/system/lib64/libkm_compat.so /dev/.kexec_ovl/libkm_compat.so
-    $BB printf '\x80\x03\x08\x36' | $BB dd of=/dev/.kexec_ovl/libkm_compat.so bs=1 seek=171824 conv=notrunc 2>/dev/null || true
+    KM_OFF=""
+    for cand in 171824 188816; do
+        HEX4=$($BB hexdump -v -s "$cand" -n 4 -e '4/1 "%02x"' /dev/.kexec_ovl/libkm_compat.so 2>/dev/null || true)
+        if [ "$HEX4" = "80030034" ]; then
+            KM_OFF="$cand"
+            break
+        fi
+    done
+    if [ -n "$KM_OFF" ]; then
+        $BB printf '\x80\x03\x08\x36' | $BB dd of=/dev/.kexec_ovl/libkm_compat.so bs=1 seek="$KM_OFF" conv=notrunc 2>/dev/null || true
+        log "Patched libkm_compat.so PureSoft KeyMint branch at offset $KM_OFF"
+    else
+        log "WARN: libkm_compat.so cbz w0 signature not found at known offsets; skipping patch"
+    fi
     $BB chmod 644 /dev/.kexec_ovl/libkm_compat.so
     $BB mount --bind /dev/.kexec_ovl/libkm_compat.so /newroot/system/lib64/libkm_compat.so
 fi

@@ -148,10 +148,12 @@ def main():
     args = ap.parse_args()
 
     spec = [
-        ("system",   os.path.join(args.dir, "system.img"),   True),
-        ("userdata", os.path.join(args.dir, "userdata.img"), False),
-        ("metadata", os.path.join(args.dir, "metadata.img"), False),
-        ("persist",  os.path.join(args.dir, "persist.img"),  False),
+        ("system",     os.path.join(args.dir, "system.img"),     True),
+        ("system_ext", os.path.join(args.dir, "system_ext.img"), True),
+        ("product",    os.path.join(args.dir, "product.img"),    True),
+        ("userdata",   os.path.join(args.dir, "userdata.img"),   False),
+        ("metadata",   os.path.join(args.dir, "metadata.img"),   False),
+        ("persist",    os.path.join(args.dir, "persist.img"),    False),
     ]
     exports = {}
     for name, path, ro in spec:

@@ -156,6 +156,15 @@ if [ -n "$GSI_SRC_DIR" ]; then
         "$ADB_BIN" shell "su -c '$TARGET/f2fs_pin_check copy /data/local/tmp/${img}.img $GSI_TARGET/${img}.img 10 > /dev/null && rm -f /data/local/tmp/${img}.img'"
         echo "[+] Pinned $GSI_TARGET/${img}.img"
     done
+    for img in system_ext product; do
+        SRC="$GSI_SRC_DIR/${img}.img"
+        if [ -f "$SRC" ]; then
+            echo "[*] Pushing & pinning optional ${img}.img..."
+            "$ADB_BIN" push "$(to_adb_path "$SRC")" "/data/local/tmp/${img}.img"
+            "$ADB_BIN" shell "su -c '$TARGET/f2fs_pin_check copy /data/local/tmp/${img}.img $GSI_TARGET/${img}.img 10 > /dev/null && rm -f /data/local/tmp/${img}.img'"
+            echo "[+] Pinned $GSI_TARGET/${img}.img"
+        fi
+    done
 fi
 
 case "$ACTION" in
